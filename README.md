@@ -14,7 +14,7 @@ Tested against physical **Delta DVP-12SE** hardware and designed for SCADA/HMI b
 - **Hardware-Aware Planning:** Automatic coalescing and chunking conforming to Delta's 100-register / 256-bit PDU limits, split memory block boundaries (`D4095/D4096`, `M1535/M1536`), and single-PDU reads for 32-bit counters.
 - **Multi-Series Hardware Profiles:** Full support for all 8 commercial Delta DVP series (ES/EX/SS, SA/SX/SC, EH2/SV, EH3/SV2, ES2/EX2, SS2, SA2/SX2, SE) mapped to 5 canonical hardware memory profiles. Automatic hardware model detection via `D1001`, strict mismatch safety gates (`--strict-series`), and persistent configuration.
 - **Telemetry Poller:** Multi-tag polling with coalescing, deadband filtering, report-by-exception (RBE), configurable heartbeat snapshots, and NDJSON/CSV streaming.
-- **Bench Diagnostic CLI (`deltactl`):** Register reads, writes, live watching, passive/active network link diagnostics (`deltactl doctor`), and an accurate local mock simulator (`deltactl mock`).
+- **Bench Diagnostic CLI (`deltactl`):** Register reads, writes, live watching, passive/active network link diagnostics (`deltactl doctor`), direct-Ethernet host setup (`deltactl net-setup`), and an accurate local mock simulator (`deltactl mock`).
 
 ---
 
@@ -327,26 +327,29 @@ To prevent accidental hardware lockups, watchdog timeouts, and machine disruptio
 
 ## Network Diagnostics (`deltactl doctor`)
 
-The `doctor` command provides non-intrusive network and PLC health diagnostics:
+The `doctor` command provides non-intrusive network and PLC health diagnostics. It is
+**strictly read-only**: it may be used to find the problem, but it never changes host
+network settings.
 
 ```bash
-# Passive mode (no host required): lists local interfaces and IP routing
+# Passive mode (no host required): inventory, IP subnets, and ARP/neighbour cache
 deltactl doctor
 
 # Active check against a PLC
 deltactl doctor --host 192.168.1.5
 # Output:
 # STATUS  CHECK       DETAIL
-# PASS    interface   Interface enp1s0 has carrier=1 (link up)
+# PASS    interface   Ethernet is up (wired); current route: Ethernet
 # PASS    address     Target 192.168.1.5 within local subnet (source IP 192.168.1.250)
 # PASS    icmp        3/3 replies, avg 0.25 ms
 # PASS    tcp502      Connected to 192.168.1.5:502 in 0.51 ms
+# PASS    arp         Found Delta PLC: 192.168.1.5 5c-8d-e5-20-96-27 dynamic
 # PASS    modbus      Read 10 diagnostic tags in 2.99 ms
 # PASS    plc         RUN mode, station ID 1, no faults, scan max 1.3 ms / WDT 200 ms
 # PASS    model       Detected model SE_EH3_SV2 (firmware 0x7C21)
 # verdict: PASS
 
-# Output machine-readable JSON
+# Output machine-readable JSON (includes the adapter inventory)
 deltactl doctor --host 192.168.1.5 --json
 
 # Strict mode: treat PLC warnings (e.g. M1067 set, scan time >= 80% WDT) as errors (exit code 1)
@@ -358,11 +361,69 @@ deltactl doctor --scan 192.168.1.0/24
 
 ### Subnet Alignment Hints
 
-If the PLC is physically reachable or routed on an interface with an incompatible subnet, `deltactl doctor` provides copy-pasteable configuration commands:
-- **Linux:** `sudo ip addr add 192.168.1.250/24 dev eth0` or `nmcli connection modify ...`
-- **Windows:** `netsh interface ipv4 add address "Ethernet" 192.168.1.250 255.255.255.0`
+`doctor` selects the PLC link from **physical adapter inventory and carrier state**, not
+from the route lookup. `Find-NetRoute` / `ip route get` is used only to report where packets
+currently go; for an off-subnet PLC that is usually the Wi-Fi default route, which is
+exactly the wrong adapter to configure.
 
-`doctor` **never executes these commands** automatically; it only suggests them for manual user execution.
+When the target is outside every local IPv4 subnet, `doctor` suggests:
+
+- **The fix command:** `deltactl net-setup --host 192.168.1.5 --interface "Ethernet"`
+- **Windows manual equivalent:** `netsh interface ipv4 set address name="Ethernet" static 192.168.1.250 255.255.255.0 gateway=none`
+- **Linux manual equivalent:** a dedicated `nmcli` profile with `ipv4.never-default yes`, or
+  `sudo ip addr replace 192.168.1.250/24 dev eth0` for an unmanaged port.
+
+Hints never select wireless, virtual, disconnected, loopback, or default-route adapters
+automatically. `doctor` **never executes these commands**; use `deltactl net-setup` for the
+snapshotted, verified, reversible workflow.
+
+---
+
+## Direct Ethernet Setup (`deltactl net-setup`)
+
+Use `net-setup` when a Delta PLC is connected directly to a PC Ethernet port and there is no
+DHCP server on that cable. The command inventories physical wired adapters, chooses a free
+address in the PLC's subnet (default `.250/24`), prints a plan, snapshots the old adapter
+state, applies the change with UAC/`sudo` when needed, and verifies the PLC with read-only
+probes. It never writes PLC registers or changes the PLC's IP/station.
+
+```bash
+# Show the plan without changing anything (no elevation)
+deltactl net-setup --host 192.168.1.5 --dry-run
+
+# Apply with a confirmation prompt
+deltactl net-setup --host 192.168.1.5
+
+# Automation / non-interactive
+deltactl net-setup --host 192.168.1.5 --yes
+
+# Override automatic selection
+deltactl net-setup --host 192.168.1.5 --interface "Ethernet" --address 192.168.1.250
+
+# Restore the adapter's previous DHCP/static configuration
+deltactl net-setup --restore
+
+# Machine-readable plan/result
+deltactl net-setup --host 192.168.1.5 --dry-run --json
+```
+
+Behavior and safety:
+
+- If TCP 502 is already reachable, it exits `0` without making a change.
+- Windows uses a static address; **DHCP on that adapter is disabled** (the plan says so).
+  `--restore` re-enables DHCP and renews, or restores the recorded static addresses/gateway/DNS.
+- Linux/NetworkManager creates a dedicated `deltactl-plc-<interface>` profile with
+  `ipv4.never-default yes`; autoconnect is off unless `--persist` is passed. Unmanaged ports
+  use a runtime-only `ip addr replace`.
+- No gateway or DNS server is added to the PLC link.
+- Every applied change is recorded in `config.json` under `network_fixes`; `--restore` removes
+  only the recorded change.
+- Ambiguous or missing wired adapters stop with a clear error instead of guessing. A wireless
+  adapter is never selected automatically.
+- Exit codes: `0` success/no-op/dry-run, `1` operational/elevation/verification failure,
+  `2` usage error or ambiguous adapter selection.
+
+See [`docs/network-setup.md`](docs/network-setup.md) for the full Windows/Linux workflow.
 
 ---
 
@@ -449,8 +510,13 @@ CLI flags (e.g. `--host`, `--port`, `--series`) always take precedence over envi
   - Writes to Timers (`T`), Counters (`C`), and Step relays (`S`) are refused by driver policy (hardware writability per the manual).
 - **`DeltaAddressError: D1000 is guarded against writes`:**
   - System registers (`D1000–D1002`, `D1010–D1012`, `D1067`, `M1000–M1003`, `M1067`) are write-protected by driver policy to safeguard PLC operation.
-- **Subnet Mismatch:**
-  - If your PC is on `192.168.0.x` and the PLC is on `192.168.1.5`, run `deltactl doctor` to view the recommended `ip addr add` or `netsh` alias commands.
+- **Subnet Mismatch / direct PLC cable:**
+  - If the PC is on `192.168.0.x` and the PLC is on `192.168.1.5`, run
+    `deltactl doctor --host 192.168.1.5` to confirm the physical wired adapter, then
+    `deltactl net-setup --host 192.168.1.5 --dry-run` to review the fix and
+    `deltactl net-setup --host 192.168.1.5` to apply it.
+  - Do not configure the Wi-Fi adapter just because it carries the default route; use the
+    wired link shown by `doctor`.
 - **PLC Stops Answering Entirely:**
   - Delta DVP Ethernet stacks may crash when subjected to malformed raw packets or socket exhaustion. Power-cycle the PLC unit.
 

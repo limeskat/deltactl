@@ -13,10 +13,16 @@ from typing import Any
 __all__ = [
     "clear_config",
     "get_config_path",
+    "latest_network_fix",
     "load_config",
+    "record_network_fix",
+    "remove_network_fix",
     "resolve_setting",
     "save_config",
+    "update_network_fix",
 ]
+
+_NETWORK_FIX_HISTORY_LIMIT = 20
 
 
 def get_config_path() -> Path:
@@ -105,6 +111,62 @@ def clear_config() -> bool:
         return True
     except FileNotFoundError:
         return False
+
+
+def _network_fix_history() -> list[dict[str, Any]]:
+    """Return the recorded network fixes, ignoring malformed entries."""
+    raw = load_config().get("network_fixes")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def record_network_fix(record: dict[str, Any]) -> dict[str, Any]:
+    """Append one network-fix record and persist it atomically.
+
+    Only the most recent :data:`_NETWORK_FIX_HISTORY_LIMIT` entries are kept,
+    so an operator cannot grow the config file without bound by repeatedly
+    running the setup command.
+    """
+    history = _network_fix_history()
+    history.append(dict(record))
+    save_config({"network_fixes": history[-_NETWORK_FIX_HISTORY_LIMIT:]})
+    return dict(record)
+
+
+def latest_network_fix(interface: str | None = None) -> dict[str, Any] | None:
+    """Return the newest recorded fix, optionally filtered by interface."""
+    history = _network_fix_history()
+    for record in reversed(history):
+        if interface is None:
+            return dict(record)
+        if str(record.get("interface", "")).casefold() == interface.casefold():
+            return dict(record)
+    return None
+
+
+def update_network_fix(fix_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+    """Merge *updates* into one recorded fix and persist the history."""
+    history = _network_fix_history()
+    changed: dict[str, Any] | None = None
+    for record in history:
+        if str(record.get("id")) == fix_id:
+            record.update(updates)
+            changed = dict(record)
+            break
+    if changed is not None:
+        save_config({"network_fixes": history})
+    return changed
+
+
+def remove_network_fix(fix_id: str) -> bool:
+    """Delete one recorded fix by id; return True when an entry was removed."""
+    history = _network_fix_history()
+    kept = [record for record in history if str(record.get("id")) != fix_id]
+    if len(kept) == len(history):
+        return False
+    save_config({"network_fixes": kept})
+    return True
 
 
 def resolve_setting(

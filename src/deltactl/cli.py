@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import datetime
 import io
+import ipaddress
 import json
 import logging
 import re
@@ -38,6 +39,17 @@ from .errors import (
     ReadOnlyAddressError,
 )
 from .mock import MockServer
+from .net_inventory import safe_collect_network_snapshot
+from .net_setup import (
+    NetSetupError,
+    NetSetupUsageError,
+    apply_fix_plan,
+    build_fix_plan,
+    format_plan,
+    plc_already_reachable,
+    resolve_target,
+    restore_last_fix,
+)
 from .packing import DType, encode_values, mask_u16
 from .planning import Tag, make_tag, plan_chunks
 from .poller import CsvWriter, FrameWriter, NdjsonWriter, TableWriter, TagPoller
@@ -193,6 +205,66 @@ def _add_doctor_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_net_setup_options(parser: argparse.ArgumentParser) -> None:
+    """Add the ``net-setup``-specific options."""
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="show the plan without changing network settings",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        default=False,
+        help="apply without an interactive confirmation",
+    )
+    parser.add_argument(
+        "--interface",
+        metavar="NAME",
+        default=None,
+        help="physical adapter to configure instead of auto-selecting one",
+    )
+    parser.add_argument(
+        "--address",
+        metavar="IP",
+        default=None,
+        help="host IPv4 address to assign (default: free address, usually .250)",
+    )
+    parser.add_argument(
+        "--prefix",
+        type=int,
+        metavar="N",
+        default=24,
+        help="subnet prefix length (default 24)",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--persist",
+        action="store_true",
+        default=False,
+        help="Linux/NetworkManager: keep the dedicated profile across reboots",
+    )
+    mode.add_argument(
+        "--runtime-only",
+        action="store_true",
+        default=False,
+        help="Linux: use ip addr instead of a NetworkManager profile",
+    )
+    parser.add_argument(
+        "--rollback-on-failure",
+        action="store_true",
+        default=False,
+        help="restore the previous adapter state if PLC verification fails",
+    )
+    parser.add_argument(
+        "--restore",
+        action="store_true",
+        default=False,
+        help="undo the most recent recorded network change",
+    )
+
+
 def _parse_listen(text: str) -> tuple[str, int]:
     """Parse a listen address formatted as ``HOST:PORT`` or ``[IPV6]:PORT``."""
     text = text.strip()
@@ -328,6 +400,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_doctor_options(doctor)
     doctor.set_defaults(_parser=doctor)
 
+    net_setup = subparsers.add_parser(
+        "net-setup", help="configure a host Ethernet link for a direct PLC connection"
+    )
+    _add_common(net_setup)
+    _add_net_setup_options(net_setup)
+    net_setup.set_defaults(_parser=net_setup)
+
     mock = subparsers.add_parser("mock", help="run a hardware-faithful mock PLC server")
     _add_common(mock)
     _add_mock_options(mock)
@@ -372,6 +451,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_watch(args)
         if args.command == "doctor":
             return _cmd_doctor(args)
+        if args.command == "net-setup":
+            return _cmd_net_setup(args)
         if args.command == "mock":
             return _cmd_mock(args)
         if args.command == "config":
@@ -389,6 +470,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except _USAGE_ERRORS as exc:
         return _fail(exc, 2)
+    except NetSetupUsageError as exc:
+        return _fail(exc, 2)
+    except NetSetupError as exc:
+        return _fail(exc, 1)
     except ReadOnlyAddressError as exc:
         return _fail(exc, 1)
     except DeltaPLCError as exc:
@@ -995,11 +1080,215 @@ def _emit_doctor(report: DoctorReport) -> None:
     print(f"{'STATUS':<8}{'CHECK':<12}{'DETAIL'}")
     for check in report.checks:
         print(f"{check.status:<8}{check.name:<12}{check.detail}")
+    if report.target is None and report.network is not None:
+        _emit_adapter_table(report.network)
     print(f"verdict: {report.verdict}")
     if report.hints:
         print("hints:")
         for hint in report.hints:
             print(f"  {hint}")
+
+
+def _emit_adapter_table(network: dict[str, Any]) -> None:
+    """Render the passive-mode adapter inventory used by doctor."""
+    adapters = network.get("adapters")
+    if not isinstance(adapters, list) or not adapters:
+        return
+    headers = ("ADAPTER", "STATUS", "MEDIA", "IPV4", "DHCP", "DEFAULT", "NOTE")
+    rows: list[tuple[str, ...]] = []
+    for adapter in adapters:
+        if not isinstance(adapter, dict):
+            continue
+        media = str(adapter.get("raw_media_type") or adapter.get("media") or "?")
+        ipv4 = ", ".join(str(value) for value in adapter.get("ipv4") or []) or "-"
+        dhcp_value = adapter.get("dhcp_enabled")
+        dhcp = "yes" if dhcp_value is True else "no" if dhcp_value is False else "?"
+        default = "yes" if adapter.get("default_route") else ""
+        notes: list[str] = []
+        if adapter.get("status") != "up":
+            notes.append("link down")
+        if adapter.get("media") == "wired" and adapter.get("is_physical"):
+            notes.append("wired")
+        elif adapter.get("media") == "wireless":
+            notes.append("wireless")
+        elif adapter.get("media") == "virtual" or not adapter.get("is_physical"):
+            notes.append("virtual")
+        if adapter.get("default_route"):
+            notes.append("default route")
+        rows.append(
+            (
+                str(adapter.get("name") or "?"),
+                str(adapter.get("status") or "?"),
+                media,
+                ipv4,
+                dhcp,
+                default,
+                ", ".join(notes),
+            )
+        )
+    if not rows:
+        return
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+    print("Adapters:")
+    print("  ".join(header.ljust(widths[index]) for index, header in enumerate(headers)))
+    for row in rows:
+        print("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
+
+
+# -- net-setup -------------------------------------------------------------
+
+
+def _emit_net_setup_plan(plan: Any, use_json: bool, *, dry_run: bool) -> None:
+    """Print a plan as JSON or human-readable text."""
+    if use_json:
+        print(json.dumps({"dry_run": dry_run, "plan": plan.to_dict()}))
+        return
+    print(format_plan(plan))
+    if dry_run:
+        print("Dry run: no network settings were changed.")
+
+
+def _emit_net_setup_result(result: Any, use_json: bool) -> None:
+    """Print an apply/restore result as JSON or text."""
+    if use_json:
+        print(json.dumps(result.to_dict()))
+        return
+    label = "PASS" if result.ok else "FAIL"
+    print(f"{label}: {result.message}")
+    verification = getattr(result, "verification", None)
+    if isinstance(verification, dict):
+        for check in verification.get("checks", []):
+            if isinstance(check, dict):
+                print(
+                    f"  {check.get('status', '?'):<8}{check.get('name', '?'):<12}"
+                    f"{check.get('detail', '')}"
+                )
+    commands = getattr(result, "commands", ())
+    if commands:
+        print("commands:")
+        for command in commands:
+            print(f"  {command}")
+
+
+def _confirm(prompt: str) -> bool:
+    """Ask a yes/no question; EOF and anything but y/yes mean no."""
+    try:
+        answer = input(prompt)
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def _cmd_net_setup(args: argparse.Namespace) -> int:
+    """Implement ``deltactl net-setup``."""
+    parser: argparse.ArgumentParser = args._parser
+    host, port, unit, timeout, _series, _strict_series = _common_settings(
+        args, parser, required=False
+    )
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    yes = bool(getattr(args, "yes", False))
+    restore = bool(getattr(args, "restore", False))
+    interface = getattr(args, "interface", None)
+    prefix = int(getattr(args, "prefix", 24))
+
+    if not 1 <= prefix <= 30:
+        parser.error(f"--prefix must be between 1 and 30, got {prefix}")
+    if restore:
+        if not dry_run and not yes:
+            if use_json:
+                parser.error("--json requires --yes (or --dry-run) with --restore")
+            if not sys.stdin.isatty():
+                parser.error("restore confirmation requires a TTY; re-run with --yes")
+            if not _confirm("Restore the most recent network change? [y/N] "):
+                print("aborted")
+                return 0
+        restore_result = restore_last_fix(interface, dry_run=dry_run)
+        _emit_net_setup_result(restore_result, use_json)
+        return 0 if restore_result.ok else 1
+
+    if not host:
+        parser.error("--host is required (or set DELTA_PLC_HOST)")
+
+    target = resolve_target(host)
+    snapshot = safe_collect_network_snapshot()
+    if interface and not snapshot.error:
+        names = [adapter.name for adapter in snapshot.adapters]
+        if not any(name.casefold() == interface.casefold() for name in names):
+            parser.error(
+                f"--interface {interface!r} not found; available: {', '.join(names) or 'none'}"
+            )
+    address = getattr(args, "address", None)
+    if address:
+        try:
+            address_ip = ipaddress.IPv4Address(address)
+        except ValueError:
+            parser.error(f"--address {address!r} is not an IPv4 address")
+        target_network = ipaddress.IPv4Network(f"{target}/{prefix}", strict=False)
+        if address_ip not in target_network:
+            parser.error(f"--address {address_ip} is not in {target_network}")
+
+    try:
+        already_reachable = asyncio.run(plc_already_reachable(target, port, timeout))
+    except Exception:  # noqa: BLE001 - an unreachable target is the normal setup case
+        already_reachable = False
+    if already_reachable:
+        if use_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "already_reachable",
+                        "message": (
+                            f"PLC {target}:{port} is already reachable; "
+                            "no host network change needed"
+                        ),
+                    }
+                )
+            )
+        else:
+            print(f"PLC {target}:{port} is already reachable; no host network change needed")
+        return 0
+
+    if not dry_run and not yes:
+        if use_json:
+            parser.error("--json requires --yes (or --dry-run)")
+        if not sys.stdin.isatty():
+            parser.error("confirmation requires a TTY; re-run with --yes")
+
+    plan = build_fix_plan(
+        target,
+        port=port,
+        unit=unit,
+        timeout=timeout,
+        snapshot=snapshot,
+        interface=interface,
+        address=address,
+        prefix=prefix,
+        persist=bool(getattr(args, "persist", False)),
+        runtime_only=bool(getattr(args, "runtime_only", False)),
+    )
+    if dry_run:
+        _emit_net_setup_plan(plan, use_json, dry_run=True)
+        return 0
+
+    if not use_json:
+        _emit_net_setup_plan(plan, False, dry_run=False)
+    if not yes and not _confirm("Apply? [y/N] "):
+        print("aborted")
+        return 0
+
+    result = asyncio.run(
+        apply_fix_plan(
+            plan,
+            rollback_on_failure=bool(getattr(args, "rollback_on_failure", False)),
+        )
+    )
+    _emit_net_setup_result(result, use_json)
+    return 0 if result.ok else 1
 
 
 # -- mock ------------------------------------------------------------------

@@ -21,6 +21,7 @@ def test_mock_subprocess_and_all_commands():
         [sys.executable, "-m", "deltactl.cli", "mock", "--listen", "127.0.0.1:0"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
         text=True,
     )
     try:

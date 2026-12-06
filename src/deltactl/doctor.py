@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import ipaddress
-import json
-import os
 import platform
 import re
 import socket
@@ -17,6 +15,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from deltactl.errors import UnknownModelCodeError
+from deltactl.net_inventory import (
+    AdapterInfo,
+    NetworkSnapshot,
+    choose_host_address,
+    route_interface_for,
+    safe_collect_network_snapshot,
+    select_candidate_adapter,
+)
 from deltactl.profiles import decode_d1001, get_profile
 from deltactl.transport import AsyncDeltaPLC
 
@@ -52,6 +58,7 @@ class DoctorReport:
     checks: list[CheckResult]
     plc: dict[str, Any] | None
     hints: list[str]
+    network: dict[str, Any] | None = None
 
     def exit_code(self, strict: bool = False) -> int:
         """Return process exit code based on report verdict."""
@@ -63,7 +70,7 @@ class DoctorReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert doctor report to dictionary matching JSON schema."""
-        return {
+        payload: dict[str, Any] = {
             "ts": self.ts,
             "target": self.target,
             "verdict": self.verdict,
@@ -71,6 +78,9 @@ class DoctorReport:
             "plc": self.plc,
             "hints": list(self.hints),
         }
+        if self.network is not None:
+            payload["network"] = self.network
+        return payload
 
 
 def verdict(checks: Sequence[CheckResult], *, strict: bool = False) -> str:
@@ -119,23 +129,65 @@ def subnet_hints(
     interface: str,
     *,
     profile: str | None = None,
-    system: str = platform.system(),
+    host_ip: str | None = None,
+    prefix: int = 24,
+    system: str | None = None,
 ) -> list[str]:
-    """Generate copy-pasteable network configuration commands for subnet mismatches."""
-    parts = target.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
-        prefix = f"{parts[0]}.{parts[1]}.{parts[2]}"
-        alias = f"{prefix}.249" if parts[3] == "250" else f"{prefix}.250"
+    """Generate safe, copy-pasteable network configuration hints.
+
+    The target must be an IPv4 literal; a hostname is never turned into a
+    ``hostname/24`` subnet.  The primary hint is always the mutating
+    ``deltactl net-setup`` command so the user gets planning, confirmation,
+    snapshotting, verification, and ``--restore`` support.  Manual commands are
+    included for operators who prefer to run them directly.
+    """
+    system_name = system or platform.system()
+    try:
+        target_ip = ipaddress.IPv4Address(target)
+    except ValueError:
+        return []
+    if not 1 <= prefix <= 30:
+        return []
+
+    if host_ip is None:
+        try:
+            chosen = choose_host_address(target_ip, prefix, [])
+        except (RuntimeError, ValueError):
+            return []
+        host_ip = str(chosen.ip)
     else:
-        alias = target
+        try:
+            host_ip = str(ipaddress.IPv4Address(host_ip))
+        except ValueError:
+            return []
 
-    if system == "Windows":
-        return [f'netsh interface ipv4 add address "{interface}" {alias} 255.255.255.0']
+    network = ipaddress.IPv4Network(f"{target_ip}/{prefix}", strict=False)
+    if ipaddress.IPv4Address(host_ip) not in network:
+        return []
+    mask = str(network.netmask)
+    iface_arg = f' --interface "{interface}"' if interface else ""
+    hints = [f"deltactl net-setup --host {target_ip}{iface_arg}"]
 
-    hints = [f"sudo ip addr add {alias}/24 dev {interface}"]
-    if profile is not None:
-        hints.append(f'nmcli connection modify "{profile}" +ipv4.addresses {alias}/24')
-        hints.append(f'nmcli connection up "{profile}"')
+    if system_name == "Windows":
+        if interface:
+            hints.append(
+                f'netsh interface ipv4 set address name="{interface}" '
+                f"static {host_ip} {mask} gateway=none"
+            )
+        return hints
+
+    if not interface:
+        return hints
+    if profile:
+        profile_name = f"deltactl-plc-{interface}"
+        hints.append(
+            "nmcli connection add type ethernet "
+            f"ifname {interface} con-name {profile_name} "
+            f"ipv4.method manual ipv4.addresses {host_ip}/{prefix} "
+            "ipv4.never-default yes ipv6.method ignore connection.autoconnect no"
+        )
+    else:
+        hints.append(f"sudo ip addr replace {host_ip}/{prefix} dev {interface}")
     return hints
 
 
@@ -187,223 +239,170 @@ async def scan_subnet(
     return sorted(found, key=lambda ip: ipaddress.ip_address(ip))
 
 
-def _check_interface_sync(target: str | None) -> tuple[CheckResult, str | None]:
-    """Check physical link and routing interface synchronously."""
-    system = platform.system()
+def _adapter_summary(adapter: AdapterInfo) -> str:
+    """One compact adapter line for passive/active diagnostics."""
+    addresses = ", ".join(adapter.ipv4_cidrs) or "no IPv4"
+    dhcp = (
+        "dhcp"
+        if adapter.dhcp_enabled is True
+        else "static"
+        if adapter.dhcp_enabled is False
+        else "dhcp?"
+    )
+    flags = []
+    if adapter.is_default_route:
+        flags.append("default route")
+    if adapter.media == "wired" and adapter.is_physical:
+        flags.append("wired")
+    elif adapter.media == "wireless":
+        flags.append("wireless")
+    elif adapter.media == "virtual":
+        flags.append("virtual")
+    suffix = f" [{', '.join(flags)}]" if flags else ""
+    return f"{adapter.name}: {adapter.status}, {addresses}, {dhcp}{suffix}"
+
+
+def _check_interface_sync(
+    target: str | None,
+    snapshot: NetworkSnapshot | None = None,
+) -> tuple[CheckResult, str | None]:
+    """Check link state and the physical candidate separately from routing.
+
+    ``Find-NetRoute`` / ``ip route get`` is used only to report the current
+    route.  The candidate comes from physical-media and carrier inventory, so an
+    off-subnet PLC does not produce a wireless adapter hint.
+    """
+    snap = snapshot if snapshot is not None else safe_collect_network_snapshot()
+    system = snap.platform
+
     if target is None:
-        # Passive mode: list available interfaces
-        if system == "Linux":
-            try:
-                ifaces = os.listdir("/sys/class/net")
-                summaries: list[str] = []
-                for iface in sorted(ifaces):
-                    state = "unknown"
-                    try:
-                        with open(f"/sys/class/net/{iface}/operstate", encoding="utf-8") as f:
-                            state = f.read().strip()
-                    except OSError:
-                        pass
-                    summaries.append(f"{iface}: {state}")
-                if summaries:
-                    return (
-                        CheckResult("interface", "PASS", f"Interfaces: {', '.join(summaries)}"),
-                        None,
-                    )
-            except OSError:
-                pass
-            return CheckResult("interface", "PASS", "No network interfaces listed"), None
-        if system == "Windows":
-            try:
-                cmd = [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "Get-NetAdapter | Select-Object -ExpandProperty Name",
-                ]
-                res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
-                names = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-                if names:
-                    return CheckResult("interface", "PASS", f"Adapters: {', '.join(names)}"), None
-            except (subprocess.SubprocessError, OSError):
-                pass
-            return CheckResult("interface", "SKIP", "cannot list network adapters on Windows"), None
-        return CheckResult("interface", "PASS", "Passive interface check"), None
+        if snap.error:
+            return CheckResult("interface", "WARN", f"network inventory failed: {snap.error}"), None
+        if not snap.adapters:
+            return CheckResult("interface", "WARN", "no network adapters discovered"), None
+        detail = "; ".join(_adapter_summary(adapter) for adapter in snap.adapters)
+        return CheckResult("interface", "PASS", f"Adapters: {detail}"), None
 
-    # Host mode: find routing interface
-    dev: str | None = None
-    if system == "Linux":
+    try:
+        target_ip = ipaddress.IPv4Address(target)
+    except ValueError:
         try:
-            res = subprocess.run(
-                ["ip", "route", "get", target],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=3,
+            target_ip = ipaddress.IPv4Address(socket.gethostbyname(target))
+        except (OSError, ValueError):
+            return (
+                CheckResult("interface", "SKIP", f"cannot resolve target {target!r}"),
+                None,
             )
-            if res.returncode == 0:
-                m = re.search(r"\bdev\s+(\S+)", res.stdout)
-                if m:
-                    dev = m.group(1)
-        except (subprocess.SubprocessError, OSError):
-            pass
-    elif system == "Windows":
-        try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "& { param($addr) Find-NetRoute -RemoteIPAddress $addr | Select-Object -ExpandProperty InterfaceAlias }",
-                target,
-            ]
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
-            for line in res.stdout.splitlines():
-                if line.strip():
-                    dev = line.strip()
-                    break
-        except (subprocess.SubprocessError, OSError):
-            pass
 
-    if not dev:
-        return CheckResult("interface", "SKIP", "cannot determine routing interface"), None
+    if snap.error:
+        return (
+            CheckResult("interface", "WARN", f"network inventory failed: {snap.error}"),
+            None,
+        )
 
-    # Inspect carrier/state
-    if system == "Linux":
-        try:
-            with open(f"/sys/class/net/{dev}/carrier", encoding="utf-8") as f:
-                carrier = f.read().strip()
-            if carrier == "0":
-                return (
-                    CheckResult("interface", "FAIL", f"Interface {dev} has carrier=0 (link down)"),
-                    dev,
-                )
-            if carrier == "1":
-                return (
-                    CheckResult("interface", "PASS", f"Interface {dev} has carrier=1 (link up)"),
-                    dev,
-                )
-        except OSError:
-            pass
+    route_dev = route_interface_for(str(target_ip), system=system)
+    if target_ip.is_loopback:
+        return (
+            CheckResult(
+                "interface",
+                "PASS",
+                f"Target {target_ip} is loopback; current route: {route_dev or 'loopback'}",
+            ),
+            route_dev,
+        )
+    selected, candidates, reason = select_candidate_adapter(snap.adapters, target_ip)
 
-        try:
-            with open(f"/sys/class/net/{dev}/operstate", encoding="utf-8") as f:
-                operstate = f.read().strip()
-            if operstate == "down":
-                return CheckResult("interface", "FAIL", f"Interface {dev} is down"), dev
-            return CheckResult("interface", "PASS", f"Interface {dev} state is {operstate}"), dev
-        except OSError:
-            pass
-        return CheckResult("interface", "SKIP", f"cannot determine link carrier for {dev}"), dev
-    if system == "Windows":
-        try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "& { param($name) Get-NetAdapter -Name $name | Select-Object -ExpandProperty Status }",
-                dev,
-            ]
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
-            status_out = res.stdout.strip().lower()
-            if status_out in ("disabled", "disconnected"):
-                return (
-                    CheckResult(
-                        "interface", "FAIL", f"Interface {dev} status: {res.stdout.strip()}"
-                    ),
-                    dev,
-                )
-            if status_out:
-                return (
-                    CheckResult(
-                        "interface", "PASS", f"Interface {dev} status: {res.stdout.strip()}"
-                    ),
-                    dev,
-                )
-        except (subprocess.SubprocessError, OSError):
-            pass
-        return CheckResult("interface", "SKIP", f"cannot determine link carrier for {dev}"), dev
+    if selected is not None:
+        detail = (
+            f"{selected.name} is {selected.status} ({selected.media}); "
+            f"current route: {route_dev or 'unknown'}"
+        )
+        return CheckResult("interface", "PASS", detail), selected.name
 
-    return CheckResult("interface", "SKIP", f"cannot determine carrier on {system}"), dev
+    already_on_subnet = [
+        adapter
+        for adapter in snap.adapters
+        if adapter.status == "up" and adapter.contains_ip(target_ip)
+    ]
+    if already_on_subnet:
+        names = ", ".join(adapter.name for adapter in already_on_subnet)
+        detail = (
+            f"Target {target_ip} is inside local subnet on {names}; "
+            f"current route: {route_dev or 'unknown'}"
+        )
+        return CheckResult("interface", "PASS", detail), route_dev
+
+    if len(candidates) > 1:
+        return CheckResult("interface", "WARN", reason), route_dev
+    return CheckResult("interface", "WARN", reason), route_dev
 
 
 def _check_address_sync(
-    target: str | None, _detected_interface: str | None
+    target: str | None,
+    _detected_interface: str | None,
+    snapshot: NetworkSnapshot | None = None,
 ) -> tuple[CheckResult, bool]:
-    """Check IP configuration and subnet containment synchronously."""
-    system = platform.system()
-    networks: list[ipaddress.IPv4Network] = []
+    """Check whether *target* is inside any local IPv4 subnet.
 
-    if system == "Linux":
-        try:
-            res = subprocess.run(
-                ["ip", "-o", "-4", "addr", "show"],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+/\d+)", line)
-                    if m:
-                        try:
-                            networks.append(ipaddress.IPv4Network(m.group(1), strict=False))
-                        except ValueError:
-                            pass
-        except (subprocess.SubprocessError, OSError):
-            pass
-    elif system == "Windows":
-        try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress, PrefixLength | ConvertTo-Json",
-            ]
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
-            if res.returncode == 0 and res.stdout.strip():
-                data = json.loads(res.stdout)
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    ip = item.get("IPAddress")
-                    prefix = item.get("PrefixLength")
-                    if ip and prefix:
-                        try:
-                            networks.append(ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False))
-                        except ValueError:
-                            pass
-        except (subprocess.SubprocessError, OSError, json.JSONDecodeError):
-            pass
+    Returns ``(check, outside_subnets)``.  Repeated APIPA networks are removed
+    from the passive display.  A routing-interface name is deliberately not
+    used here; subnet containment is an address question, not a route question.
+    """
+    snap = snapshot if snapshot is not None else safe_collect_network_snapshot()
+    if snap.error:
+        return CheckResult("address", "SKIP", f"network inventory failed: {snap.error}"), False
+
+    networks: list[ipaddress.IPv4Network] = []
+    seen_networks: set[str] = set()
+    for adapter in snap.adapters:
+        for cidr in adapter.ipv4_cidrs:
+            try:
+                network = ipaddress.IPv4Network(cidr, strict=False)
+            except ValueError:
+                continue
+            key = str(network)
+            if key not in seen_networks:
+                seen_networks.add(key)
+                networks.append(network)
 
     if target is None:
-        if networks:
-            net_strs = [str(n) for n in networks]
-            return CheckResult("address", "PASS", f"Local subnets: {', '.join(net_strs)}"), False
-        return CheckResult("address", "SKIP", "no local subnets discovered"), False
-
-    src_ip = None
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect((target, 80))
-            src_ip = s.getsockname()[0]
-    except OSError:
-        pass
-
-    if not networks:
-        return CheckResult("address", "SKIP", "unable to determine local subnets"), False
+        display = [str(network) for network in networks if not network.is_loopback]
+        if display:
+            return (
+                CheckResult("address", "PASS", f"Local subnets: {', '.join(display)}"),
+                False,
+            )
+        return CheckResult("address", "SKIP", "no local IPv4 subnets discovered"), False
 
     try:
         tgt_ip = ipaddress.ip_address(target)
-    except ValueError as e:
-        return CheckResult("address", "SKIP", f"invalid target IP: {e}"), False
+    except ValueError:
+        try:
+            tgt_ip = ipaddress.ip_address(socket.gethostbyname(target))
+        except (OSError, ValueError) as exc:
+            return CheckResult("address", "SKIP", f"cannot resolve target: {exc}"), False
+    if not isinstance(tgt_ip, ipaddress.IPv4Address):
+        return CheckResult("address", "SKIP", f"target {tgt_ip} is not IPv4"), False
 
-    in_local = any(tgt_ip in net for net in networks)
+    src_ip = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((str(tgt_ip), 80))
+            src_ip = sock.getsockname()[0]
+    except OSError:
+        pass
+
+    if not networks and not tgt_ip.is_loopback:
+        return CheckResult("address", "SKIP", "no local IPv4 subnets discovered"), False
+
+    in_local = tgt_ip.is_loopback or any(tgt_ip in network for network in networks)
     if in_local:
-        detail = f"Target {target} within local subnet"
+        detail = f"Target {tgt_ip} within local subnet"
         if src_ip:
             detail += f" (source IP {src_ip})"
         return CheckResult("address", "PASS", detail), False
 
-    detail = f"Target {target} is outside local subnets"
+    detail = f"Target {tgt_ip} is outside all local IPv4 subnets"
     if src_ip:
         detail += f" (source IP {src_ip})"
     return CheckResult("address", "WARN", detail), True
@@ -421,7 +420,14 @@ def _check_icmp_sync(target: str | None) -> CheckResult:
         cmd = ["ping", "-c", "3", "-i", "0.2", "-W", "1", target]
 
     try:
-        res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
+        res = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
     except FileNotFoundError:
         return CheckResult("icmp", "SKIP", "ping binary not found")
     except subprocess.TimeoutExpired:
@@ -433,7 +439,14 @@ def _check_icmp_sync(target: str | None) -> CheckResult:
     if not is_windows and res.returncode == 2 and "-i" in cmd:
         try:
             cmd = ["ping", "-c", "3", "-W", "1", target]
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
+            res = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
         except subprocess.TimeoutExpired:
             return CheckResult("icmp", "WARN", "ping timed out (0/3 replies)")
         except (subprocess.SubprocessError, OSError) as e:
@@ -466,18 +479,33 @@ def _check_icmp_sync(target: str | None) -> CheckResult:
     return CheckResult("icmp", "WARN", "0/3 replies")
 
 
-def _check_arp_sync() -> CheckResult:
+def _check_arp_sync(target: str | None = None) -> CheckResult:
     """Inspect local ARP/neighbor cache for Delta PLC MAC addresses."""
     delta_ouis = {"5C:8D:E5", "00:18:23", "00:06:6E", "20:F8:5E"}
     norm_ouis = {oui.lower().replace("-", ":") for oui in delta_ouis}
 
-    cmd = ["ip", "neigh", "show"] if platform.system() != "Windows" else ["arp", "-a"]
+    if platform.system() == "Windows":
+        cmd = ["arp", "-a"] + ([target] if target else [])
+    else:
+        cmd = ["ip", "neigh", "show"] + ([target] if target else [])
     try:
-        res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=5)
+        res = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
     except FileNotFoundError:
         try:
             res = subprocess.run(
-                ["arp", "-a"], check=False, capture_output=True, text=True, timeout=5
+                ["arp", "-a"] + ([target] if target else []),
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
             )
         except (subprocess.SubprocessError, OSError):
             return CheckResult("arp", "SKIP", "ARP tool not available")
@@ -514,6 +542,7 @@ def _get_nmcli_profile(interface: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=2,
+            stdin=subprocess.DEVNULL,
         )
         if res.returncode == 0:
             for line in res.stdout.splitlines():
@@ -523,6 +552,16 @@ def _get_nmcli_profile(interface: str) -> str | None:
     except (subprocess.SubprocessError, OSError):
         pass
     return None
+
+
+def _describe_exception(exc: BaseException) -> str:
+    """Format Windows' empty ``TimeoutError()`` as something actionable."""
+    name = type(exc).__name__
+    errno = getattr(exc, "errno", None)
+    text = str(exc) or "timed out or connection refused"
+    if errno is not None:
+        return f"{name} (errno={errno}): {text}"
+    return f"{name}: {text}"
 
 
 async def _check_tcp502(host: str, port: int, timeout: float) -> CheckResult:
@@ -547,9 +586,17 @@ async def _check_tcp502(host: str, port: int, timeout: float) -> CheckResult:
             latency_ms=latency_ms,
         )
     except (OSError, asyncio.TimeoutError) as e:
-        return CheckResult("tcp502", "FAIL", f"Connection to {host}:{port} failed: {e}")
+        return CheckResult(
+            "tcp502",
+            "FAIL",
+            f"Connection to {host}:{port} failed: {_describe_exception(e)}",
+        )
     except Exception as e:  # noqa: BLE001
-        return CheckResult("tcp502", "FAIL", f"Connection to {host}:{port} failed: {e}")
+        return CheckResult(
+            "tcp502",
+            "FAIL",
+            f"Connection to {host}:{port} failed: {_describe_exception(e)}",
+        )
 
 
 async def _check_modbus_and_plc(
@@ -655,6 +702,58 @@ async def _check_modbus_and_plc(
         return modbus_res, plc_res, model_res, None
 
 
+def _resolve_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    try:
+        return ipaddress.IPv4Address(host)
+    except ValueError:
+        try:
+            return ipaddress.IPv4Address(socket.gethostbyname(host))
+        except (OSError, ValueError):
+            return None
+
+
+def _subnet_hints_for_doctor(
+    host: str,
+    snapshot: NetworkSnapshot,
+    hints: list[str],
+) -> None:
+    """Append remediation hints using the physical link candidate, not the route."""
+    target_ip = _resolve_ipv4(host)
+    if target_ip is None:
+        hints.append(f"Cannot resolve {host!r} to IPv4; check the hostname/address.")
+        return
+
+    selected, candidates, reason = select_candidate_adapter(snapshot.adapters, target_ip)
+    if selected is None:
+        hints.append(f"Cannot choose a wired PLC adapter automatically: {reason}")
+        if candidates:
+            names = ", ".join(adapter.name for adapter in candidates)
+            hints.append(f"Candidate adapters: {names}. Re-run with --interface <name>.")
+        hints.append(
+            f"After confirming the Ethernet cable, run: deltactl net-setup --host {target_ip}"
+        )
+        return
+
+    try:
+        host_address = choose_host_address(target_ip, 24, snapshot.adapters)
+        host_ip = str(host_address.ip)
+    except (RuntimeError, ValueError):
+        host_ip = None
+    profile = selected.nm_profile
+    if profile is None and snapshot.platform == "Linux":
+        profile = _get_nmcli_profile(selected.name)
+    hints.extend(
+        subnet_hints(
+            str(target_ip),
+            selected.name,
+            profile=profile,
+            host_ip=host_ip,
+            prefix=24,
+            system=snapshot.platform,
+        )
+    )
+
+
 async def run_doctor(
     host: str | None = None,
     *,
@@ -665,18 +764,23 @@ async def run_doctor(
     timeout: float = 2.0,
     series: str = "auto",
 ) -> DoctorReport:
-    """Run system network and PLC diagnostics."""
+    """Run system network and PLC diagnostics.
+
+    One adapter inventory snapshot is collected per run.  Route lookup is used
+    only for reporting; the physical candidate comes from link/media inventory.
+    """
     ts = datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
     checks: list[CheckResult] = []
     hints: list[str] = []
     plc_dict: dict[str, Any] | None = None
+    snapshot = await asyncio.to_thread(safe_collect_network_snapshot)
 
     if host is None:
         # Passive mode: informational checks only
-        iface_res, _ = await asyncio.to_thread(_check_interface_sync, None)
+        iface_res, _ = await asyncio.to_thread(_check_interface_sync, None, snapshot)
         checks.append(iface_res)
 
-        addr_res, _ = await asyncio.to_thread(_check_address_sync, None, None)
+        addr_res, _ = await asyncio.to_thread(_check_address_sync, None, None, snapshot)
         checks.append(addr_res)
 
         arp_res = await asyncio.to_thread(_check_arp_sync)
@@ -695,30 +799,32 @@ async def run_doctor(
         return DoctorReport(
             ts=ts,
             target=None,
-            verdict="PASS",
+            verdict=verdict(checks, strict=strict),
             checks=checks,
             plc=None,
             hints=hints,
+            network=snapshot.to_dict(),
         )
 
     # Host mode
     target = {"host": host, "port": port, "unit": unit}
 
-    iface_res, dev = await asyncio.to_thread(_check_interface_sync, host)
+    iface_res, dev = await asyncio.to_thread(_check_interface_sync, host, snapshot)
     checks.append(iface_res)
 
-    addr_res, outside_subnets = await asyncio.to_thread(_check_address_sync, host, dev)
+    addr_res, outside_subnets = await asyncio.to_thread(_check_address_sync, host, dev, snapshot)
     checks.append(addr_res)
     if outside_subnets:
-        iface_name = dev or ("Ethernet" if platform.system() == "Windows" else "enp1s0")
-        profile = _get_nmcli_profile(iface_name)
-        hints.extend(subnet_hints(host, iface_name, profile=profile))
+        _subnet_hints_for_doctor(host, snapshot, hints)
 
     icmp_res = await asyncio.to_thread(_check_icmp_sync, host)
     checks.append(icmp_res)
 
     tcp_res = await _check_tcp502(host, port, timeout)
     checks.append(tcp_res)
+
+    arp_res = await asyncio.to_thread(_check_arp_sync, str(_resolve_ipv4(host) or host))
+    checks.append(arp_res)
 
     if tcp_res.status == "PASS":
         modbus_res, plc_res, model_res, plc_dict = await _check_modbus_and_plc(
@@ -772,4 +878,5 @@ async def run_doctor(
         checks=checks,
         plc=plc_dict,
         hints=hints,
+        network=snapshot.to_dict(),
     )

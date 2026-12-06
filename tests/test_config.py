@@ -7,9 +7,13 @@ import pytest
 from deltactl.config import (
     clear_config,
     get_config_path,
+    latest_network_fix,
     load_config,
+    record_network_fix,
+    remove_network_fix,
     resolve_setting,
     save_config,
+    update_network_fix,
 )
 
 
@@ -125,3 +129,36 @@ def test_resolve_setting(tmp_path, monkeypatch):
     assert (
         resolve_setting(args_empty, "series", "DELTA_PLC_SERIES", "series", "DEFAULT") == "DEFAULT"
     )
+
+
+def test_network_fix_history(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    monkeypatch.setattr("deltactl.config.get_config_path", lambda: cfg_file)
+
+    for index in range(25):
+        record_network_fix(
+            {
+                "id": f"fix-{index}",
+                "interface": "Ethernet" if index % 2 == 0 else "Ethernet 2",
+                "backend": "netsh",
+            }
+        )
+
+    history = load_config()["network_fixes"]
+    assert len(history) == 20
+    assert history[0]["id"] == "fix-5"
+    assert latest_network_fix()["id"] == "fix-24"
+    assert latest_network_fix("ethernet")["id"] == "fix-24"
+
+    updated = update_network_fix("fix-24", {"verified": True})
+    assert updated is not None and updated["verified"] is True
+    assert latest_network_fix()["verified"] is True
+    assert update_network_fix("missing", {"verified": True}) is None
+
+    assert remove_network_fix("fix-24") is True
+    assert remove_network_fix("fix-24") is False
+    assert latest_network_fix()["id"] == "fix-23"
+
+    # Malformed history is ignored rather than crashing.
+    cfg_file.write_text(json.dumps({"schema_version": 1, "network_fixes": "bad"}))
+    assert latest_network_fix() is None

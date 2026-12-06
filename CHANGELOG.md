@@ -3,6 +3,38 @@
 All notable changes to `deltactl` are documented here. The project is pre-1.0;
 minor releases may contain breaking API changes, which are called out explicitly.
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- `deltactl net-setup`: link-driven direct-Ethernet setup for a PLC with no DHCP server.
+  It plans the change, snapshots the adapter, applies it through Windows UAC or Linux
+  `sudo`/NetworkManager, verifies the PLC with read-only probes, records the change in
+  `config.json`, and supports `--restore`, `--dry-run`, `--json`, `--persist`, and
+  `--runtime-only`.
+- Shared Windows/Linux adapter inventory (`net_inventory`) using one PowerShell snapshot on
+  Windows and sysfs/`ip -j`/`nmcli` on Linux. Candidate selection is based on physical media
+  and carrier, never the default-route adapter.
+- `doctor` now prints a passive adapter table, includes the adapter inventory in JSON, runs an
+  active ARP/neighbour check, and selects hint interfaces from the physical link candidate.
+
+### Changed
+
+- Subnet hints now point to `deltactl net-setup` and use platform-accurate commands. Windows
+  hints use `netsh ... set address ... static` rather than the misleading `add address`
+  (which disables DHCP silently).
+- Passive `doctor` verdicts are computed from the real checks instead of being hard-coded to
+  `PASS`; an adapter-inventory failure is reported as `WARN`.
+- PowerShell/`ping`/`arp`/`nmcli` subprocesses receive `stdin=DEVNULL` and a longer timeout,
+  avoiding cold-start and captured-stdin failures.
+
+### Fixed
+
+- `doctor` no longer suggests configuring the Wi-Fi adapter when the PLC is off-subnet and
+  Wi-Fi carries the default route.
+- TCP 502 failures always include exception type and errno instead of an empty message.
+- Repeated APIPA subnets are deduplicated in passive output.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added
