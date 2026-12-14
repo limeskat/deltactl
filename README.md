@@ -15,6 +15,7 @@ Tested against physical **Delta DVP-12SE** hardware and designed for SCADA/HMI b
 - **Multi-Series Hardware Profiles:** Full support for all 8 commercial Delta DVP series (ES/EX/SS, SA/SX/SC, EH2/SV, EH3/SV2, ES2/EX2, SS2, SA2/SX2, SE) mapped to 5 canonical hardware memory profiles. Automatic hardware model detection via `D1001`, strict mismatch safety gates (`--strict-series`), and persistent configuration.
 - **Telemetry Poller:** Multi-tag polling with coalescing, deadband filtering, report-by-exception (RBE), configurable heartbeat snapshots, and NDJSON/CSV streaming.
 - **Bench Diagnostic CLI (`deltactl`):** Register reads, writes, live watching, passive/active network link diagnostics (`deltactl doctor`), direct-Ethernet host setup (`deltactl net-setup`), and an accurate local mock simulator (`deltactl mock`).
+- **Modbus Framers:** Standard Modbus TCP (`framer="socket"`, the default) plus Modbus ASCII-over-TCP (`framer="ascii"`) for the WPLSoft `DVPSimulator` bench transport — see [Modbus ASCII-over-TCP](#modbus-ascii-over-tcp-framerascii-dvpsimulator) below.
 
 ---
 
@@ -51,6 +52,8 @@ from deltactl import AsyncDeltaPLC
 async def main():
     # series="auto" (default) queries D1001 to detect the PLC model automatically.
     # An explicit series or alias can also be passed (e.g. series="SS2").
+    # framer="socket" (default) is standard Modbus TCP; use framer="ascii" only
+    # to talk to the WPLSoft DVPSimulator over TCP (development/bench transport).
     async with AsyncDeltaPLC("192.168.1.5", port=502, unit=1, series="auto") as plc:
         # Read watchdog setpoint (D1000) and CPU RUN state (M1000)
         wdt = await plc.read("D1000")
@@ -70,6 +73,7 @@ asyncio.run(main())
 ```python
 from deltactl import DeltaPLC
 
+# framer="socket" is the default; framer="ascii" targets DVPSimulator (bench only).
 with DeltaPLC("192.168.1.5", port=502, unit=1) as plc:
     val = plc.read("D100")
     plc.write("D9000", 42)
@@ -101,7 +105,50 @@ deltactl series-detect --host 192.168.1.5 --save
 
 # Read with explicit profile or strict safety checking
 deltactl read D0 --series SS2 --strict-series --host 192.168.1.5
+
+# Modbus ASCII-over-TCP against WPLSoft DVPSimulator (bench transport, see below)
+deltactl read D1000 --host 127.0.0.1 --port 10000 --framer ascii
+deltactl series-detect --host 127.0.0.1 --port 10000 --framer ascii
+deltactl doctor --host 127.0.0.1 --port 10000 --framer ascii
 ```
+
+---
+
+## Modbus ASCII-over-TCP (`framer="ascii"`, DVPSimulator)
+
+`deltactl` supports two Modbus TCP framers, selected with the `framer` parameter /
+`--framer` CLI flag (also `DELTA_PLC_FRAMER` or a `"framer"` config-file key, flag >
+env > config > default):
+
+| `framer` | Meaning |
+|---|---|
+| `"socket"` (default) | Standard Modbus TCP (MBAP framing) — real DVP PLCs and `deltactl mock` by default. |
+| `"ascii"` | Modbus ASCII-over-TCP, as spoken by the WPLSoft `DVPSimulator` (e.g. `127.0.0.1:10000`). **Development/bench transport only — not a production mode.** |
+
+```python
+from deltactl import DeltaPLC
+
+# Talk to a running DVPSimulator instance; deltactl only connects to it.
+with DeltaPLC("127.0.0.1", port=10000, framer="ascii") as plc:
+    print(plc.read("D1000"))
+```
+
+```bash
+deltactl read D1000 --host 127.0.0.1 --port 10000 --framer ascii
+DELTA_PLC_FRAMER=ascii deltactl read D1000 --host 127.0.0.1 --port 10000
+deltactl mock --listen 127.0.0.1:10000 --framer ascii   # ASCII-framed mock server
+```
+
+Notes:
+
+- `"ascii"` is a **development/bench transport** for `DVPSimulator`, not a production
+  mode; production PLCs use the default `"socket"` framer. The client and server
+  framers must match, otherwise requests time out.
+- Simulator lifecycle (start, download, stop, any 60 s cap) stays in
+  WPLSoft/MCP tooling — `deltactl` only connects to an already-running simulator.
+- Any `framer` value other than `"socket"`/`"ascii"` is rejected
+  (`DeltaValueError` in Python, exit code 2 from the CLI). The normalized value is
+  exposed as `AsyncDeltaPLC.framer` / `DeltaPLC.framer` / `MockServer.framer`.
 
 ---
 
@@ -483,11 +530,12 @@ HIL write tests will **never** touch inputs, outputs (`Y`), or system control re
 | `DELTA_PLC_UNIT` | Modbus Unit ID / Slave ID | `1` |
 | `DELTA_PLC_TIMEOUT` | Network socket timeout in seconds | `2.0` |
 | `DELTA_PLC_SERIES` | Target PLC hardware profile name or alias | `auto` |
+| `DELTA_PLC_FRAMER` | Modbus TCP framer: `socket` (default) or `ascii` (DVPSimulator bench transport) | `socket` |
 | `DELTA_PLC_HIL_HOST` | Host address for HIL test execution | *(Unset: HIL tests skipped)* |
 | `DELTA_PLC_HIL_UNIT` | Unit ID for HIL test execution | `1` |
 | `DELTA_PLC_HIL_WRITES` | Set to `1` to enable scratch writes in HIL tests | `0` (disabled) |
 
-CLI flags (e.g. `--host`, `--port`, `--series`) always take precedence over environment variables.
+CLI flags (e.g. `--host`, `--port`, `--series`, `--framer`) always take precedence over environment variables, which take precedence over the config file (`"framer"` key for `DELTA_PLC_FRAMER`).
 
 ---
 

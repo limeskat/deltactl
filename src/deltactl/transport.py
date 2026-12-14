@@ -23,6 +23,7 @@ from typing import Any
 
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ConnectionException, ModbusException, ModbusIOException
+from pymodbus.framer import FramerType
 
 from .addressing import Address, View, parse_raw, raw_type_for, validate_span
 from .errors import (
@@ -57,7 +58,30 @@ from .profiles import (
     intersect_profiles,
 )
 
-__all__ = ["AsyncDeltaPLC", "GroupResult", "decode_group_values"]
+__all__ = ["AsyncDeltaPLC", "GroupResult", "decode_group_values", "resolve_framer"]
+
+_FRAMERS: dict[str, FramerType] = {
+    "socket": FramerType.SOCKET,
+    "ascii": FramerType.ASCII,
+}
+
+
+def resolve_framer(framer: str) -> tuple[str, FramerType]:
+    """Normalize *framer* to ``(name, FramerType)`` or raise ``DeltaValueError``.
+
+    Accepts ``"socket"`` (the default Modbus TCP MBAP framing) and ``"ascii"``
+    (Modbus ASCII-over-TCP, as used by the WPLSoft ``DVPSimulator``), matched
+    case-insensitively and ignoring surrounding whitespace.
+    """
+    if isinstance(framer, FramerType):
+        normalized = framer.value
+    else:
+        normalized = str(framer).strip().lower()
+    framer_type = _FRAMERS.get(normalized)
+    if framer_type is None:
+        raise DeltaValueError(f"invalid framer {framer!r}: expected 'socket' or 'ascii'")
+    return normalized, framer_type
+
 
 #: pymodbus method name per read function code.
 _METHOD_FOR: dict[int, str] = {
@@ -213,7 +237,9 @@ class AsyncDeltaPLC:
         auto_connect: bool = False,
         series: str | SeriesProfile = "auto",
         strict_series: bool = False,
+        framer: str = "socket",
     ) -> None:
+        self.framer, framer_type = resolve_framer(framer)
         self.host = host
         self.port = port
         self.unit = unit
@@ -239,7 +265,7 @@ class AsyncDeltaPLC:
         self._effective_profile: SeriesProfile = self._configured_profile or DEFAULT_PROFILE
         # The driver owns retry and reconnect policy, so pymodbus defaults are off.
         self._client = AsyncModbusTcpClient(
-            host, port=port, timeout=timeout, retries=0, reconnect_delay=0
+            host, port=port, framer=framer_type, timeout=timeout, retries=0, reconnect_delay=0
         )
         self._lock = asyncio.Lock()
 

@@ -46,6 +46,7 @@ from .dvp_map import (
     XY_COUNT,
 )
 from .packing import DType, encode_value
+from .transport import resolve_framer
 
 __all__ = ["MockServer", "MockStats"]
 
@@ -424,7 +425,10 @@ class MockServer:
         fixed_scan_ms: float | None = None,
         live_scan: bool = False,
         station_id: int | None = None,
+        framer: str = "socket",
     ) -> None:
+        self.framer, framer_type = resolve_framer(framer)
+        self._framer_type = framer_type
         if fixed_scan_ms is not None and live_scan:
             raise ValueError("fixed_scan_ms and live_scan are mutually exclusive")
         self.host = host
@@ -477,6 +481,7 @@ class MockServer:
             stats=self.stats,
             max_clients=self.max_clients,
             address=(self.host, self.port),
+            framer=self._framer_type,
         )
         await self._server.serve_forever(background=True)
         # In pymodbus 3.16 `transport` is the asyncio Server, not a socket transport.

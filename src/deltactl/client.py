@@ -21,7 +21,7 @@ from typing import Any, TypeVar
 from .errors import DeltaTimeoutError
 from .planning import ReadGroup
 from .profiles import SeriesProfile
-from .transport import AsyncDeltaPLC, GroupResult
+from .transport import AsyncDeltaPLC, GroupResult, resolve_framer
 
 __all__ = ["DeltaPLC"]
 
@@ -107,8 +107,10 @@ class DeltaPLC:
         auto_connect: bool = False,
         series: str | SeriesProfile = "auto",
         strict_series: bool = False,
+        framer: str = "socket",
         sync_call_timeout: float = 120.0,
     ) -> None:
+        normalized_framer, _framer_type = resolve_framer(framer)
         options: dict[str, Any] = {
             "port": port,
             "unit": unit,
@@ -123,6 +125,7 @@ class DeltaPLC:
             "auto_connect": auto_connect,
             "series": series,
             "strict_series": strict_series,
+            "framer": normalized_framer,
         }
         self.sync_call_timeout = sync_call_timeout
         self._loop_thread = _LoopThread()
@@ -136,6 +139,11 @@ class DeltaPLC:
         atexit.register(self.close)
 
     # -- lifecycle ---------------------------------------------------------
+
+    @property
+    def framer(self) -> str:
+        """Normalized Modbus framer name ('socket' or 'ascii')."""
+        return self._client.framer
 
     @property
     def series(self) -> str | SeriesProfile:

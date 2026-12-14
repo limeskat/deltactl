@@ -605,6 +605,7 @@ async def _check_modbus_and_plc(
     unit: int,
     timeout: float,
     series: str = "auto",
+    framer: str = "socket",
 ) -> tuple[CheckResult, CheckResult, CheckResult, dict[str, Any] | None]:
     """Perform Modbus diagnostic reads and interpret PLC state."""
     start = time.perf_counter()
@@ -621,7 +622,9 @@ async def _check_modbus_and_plc(
         "D1121",
     ]
     try:
-        async with AsyncDeltaPLC(host, port=port, unit=unit, timeout=timeout) as plc_client:
+        async with AsyncDeltaPLC(
+            host, port=port, unit=unit, timeout=timeout, framer=framer
+        ) as plc_client:
             data = await plc_client.read_many(tags)
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
 
@@ -763,6 +766,7 @@ async def run_doctor(
     strict: bool = False,
     timeout: float = 2.0,
     series: str = "auto",
+    framer: str = "socket",
 ) -> DoctorReport:
     """Run system network and PLC diagnostics.
 
@@ -828,7 +832,7 @@ async def run_doctor(
 
     if tcp_res.status == "PASS":
         modbus_res, plc_res, model_res, plc_dict = await _check_modbus_and_plc(
-            host, port, unit, timeout, series=series
+            host, port, unit, timeout, series=series, framer=framer
         )
         checks.append(modbus_res)
         checks.append(plc_res)

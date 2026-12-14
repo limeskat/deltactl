@@ -54,7 +54,7 @@ from .packing import DType, encode_values, mask_u16
 from .planning import Tag, make_tag, plan_chunks
 from .poller import CsvWriter, FrameWriter, NdjsonWriter, TableWriter, TagPoller
 from .profiles import SeriesProfile, get_profile
-from .transport import AsyncDeltaPLC
+from .transport import AsyncDeltaPLC, resolve_framer
 
 __all__ = ["build_parser", "main"]
 
@@ -102,6 +102,17 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--unit", type=int, metavar="ID", default=argparse.SUPPRESS)
     group.add_argument("--timeout", type=float, metavar="SECONDS", default=argparse.SUPPRESS)
     group.add_argument("--series", metavar="SERIES", default=argparse.SUPPRESS)
+    group.add_argument(
+        "--framer",
+        type=str.lower,
+        choices=("socket", "ascii"),
+        default=argparse.SUPPRESS,
+        metavar="FRAMER",
+        help=(
+            "Modbus TCP framer: socket (default) or ascii "
+            "(development/bench transport for WPLSoft DVPSimulator over TCP)"
+        ),
+    )
     group.add_argument("--strict-series", action="store_true", default=argparse.SUPPRESS)
     group.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     group.add_argument("-v", "--verbose", action="count", default=argparse.SUPPRESS)
@@ -513,13 +524,30 @@ def _configure_logging(args: argparse.Namespace) -> None:
 # -- global option resolution ---------------------------------------------
 
 
+def _resolve_framer_setting(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+    """Resolve and validate the framer with flag > env > config > default.
+
+    An empty value means ``"socket"`` (like an empty ``series`` means ``"auto"``);
+    anything other than ``socket``/``ascii`` is a usage error via ``parser.error``,
+    matching the unknown-series handling in :func:`_common_settings`.
+    """
+    raw = resolve_setting(args, "framer", "DELTA_PLC_FRAMER", "framer", "socket")
+    if not raw:
+        raw = "socket"
+    try:
+        framer, _framer_type = resolve_framer(str(raw))
+    except DeltaValueError:
+        parser.error(f"unknown framer '{raw}'")
+    return framer
+
+
 @overload
 def _common_settings(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
     *,
     required: Literal[True] = True,
-) -> tuple[str, int, int, float, str, bool]: ...
+) -> tuple[str, int, int, float, str, bool, str]: ...
 
 
 @overload
@@ -528,7 +556,7 @@ def _common_settings(
     parser: argparse.ArgumentParser,
     *,
     required: Literal[False],
-) -> tuple[str | None, int, int, float, str, bool]: ...
+) -> tuple[str | None, int, int, float, str, bool, str]: ...
 
 
 def _common_settings(
@@ -536,8 +564,11 @@ def _common_settings(
     parser: argparse.ArgumentParser,
     *,
     required: bool = True,
-) -> tuple[str | None, int, int, float, str, bool]:
-    """Resolve host/port/unit/timeout/series/strict_series with flag > env > config > default."""
+) -> tuple[str | None, int, int, float, str, bool, str]:
+    """Resolve common settings with flag > env > config > default.
+
+    Returns ``(host, port, unit, timeout, series, strict_series, framer)``.
+    """
     host = resolve_setting(args, "host", "DELTA_PLC_HOST", "host", None)
     if not host:
         if required:
@@ -555,7 +586,8 @@ def _common_settings(
             get_profile(series)
         except (ValueError, DeltaValueError):
             parser.error(f"unknown series '{series}'")
-    return host, port, unit, timeout, series, strict_series
+    framer = _resolve_framer_setting(args, parser)
+    return host, port, unit, timeout, series, strict_series, framer
 
 
 def _resolve_int(args: argparse.Namespace, attr: str, env: str, key: str, default: int) -> int:
@@ -611,7 +643,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
     if raw is None and raw_type is not None:
         parser.error("--raw-type requires --raw")
 
-    host, port, unit, timeout, series, strict_series = _common_settings(
+    host, port, unit, timeout, series, strict_series, framer = _common_settings(
         args, parser, required=False
     )
     configured_profile = get_profile(series) if series != "auto" else None
@@ -655,6 +687,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
         timeout=timeout,
         series=series,
         strict_series=strict_series,
+        framer=framer,
     ) as plc:
         if single:
             values = _read_one(plc, resolved[0], value_count)
@@ -734,7 +767,7 @@ def _cmd_write(args: argparse.Namespace) -> int:
     if raw is None and raw_type is not None:
         parser.error("--raw-type requires --raw")
 
-    host, port, unit, timeout, series, strict_series = _common_settings(
+    host, port, unit, timeout, series, strict_series, framer = _common_settings(
         args, parser, required=False
     )
     configured_profile = get_profile(series) if series != "auto" else None
@@ -787,6 +820,7 @@ def _cmd_write(args: argparse.Namespace) -> int:
         timeout=timeout,
         series=series,
         strict_series=strict_series,
+        framer=framer,
     ) as plc:
         _perform_write(plc, tag, values, explicit)
 
@@ -940,6 +974,7 @@ async def _run_watch(
     writer: FrameWriter,
     series: str = "auto",
     strict_series: bool = False,
+    framer: str = "socket",
 ) -> int:
     """Run the watch loop inside an :class:`AsyncDeltaPLC` context."""
     async with AsyncDeltaPLC(
@@ -949,6 +984,7 @@ async def _run_watch(
         timeout=timeout,
         series=series,
         strict_series=strict_series,
+        framer=framer,
     ) as plc:
         return await _watch(plc, tags, args, writer)
 
@@ -976,7 +1012,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if args.heartbeat < 0:
         parser.error("--heartbeat must be non-negative")
 
-    host, port, unit, timeout, series, strict_series = _common_settings(
+    host, port, unit, timeout, series, strict_series, framer = _common_settings(
         args, parser, required=False
     )
     configured_profile = get_profile(series) if series != "auto" else None
@@ -1028,6 +1064,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 writer,
                 series=series,
                 strict_series=strict_series,
+                framer=framer,
             )
         )
         return 0
@@ -1050,7 +1087,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     parser: argparse.ArgumentParser = args._parser
     if getattr(args, "strict_series", False):
         parser.error("--strict-series cannot be used with doctor; use --strict instead")
-    host, port, unit, timeout, series, _strict_series = _common_settings(
+    host, port, unit, timeout, series, _strict_series, framer = _common_settings(
         args, parser, required=False
     )
     strict = bool(getattr(args, "strict", False))
@@ -1066,6 +1103,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             strict=strict,
             timeout=timeout,
             series=series,
+            framer=framer,
         )
     )
     if use_json:
@@ -1185,7 +1223,7 @@ def _confirm(prompt: str) -> bool:
 def _cmd_net_setup(args: argparse.Namespace) -> int:
     """Implement ``deltactl net-setup``."""
     parser: argparse.ArgumentParser = args._parser
-    host, port, unit, timeout, _series, _strict_series = _common_settings(
+    host, port, unit, timeout, _series, _strict_series, _framer = _common_settings(
         args, parser, required=False
     )
     use_json = bool(getattr(args, "json", False))
@@ -1296,6 +1334,8 @@ def _cmd_net_setup(args: argparse.Namespace) -> int:
 
 def _cmd_mock(args: argparse.Namespace) -> int:
     """Implement ``deltactl mock``."""
+    parser: argparse.ArgumentParser = args._parser
+    framer = _resolve_framer_setting(args, parser)
     host, port = args.listen if isinstance(args.listen, tuple) else _parse_listen(args.listen)
     seed = None
     if getattr(args, "seed", None) is not None:
@@ -1315,6 +1355,7 @@ def _cmd_mock(args: argparse.Namespace) -> int:
         plc_stop=args.plc_stop,
         fixed_scan_ms=args.fixed_scan_ms,
         live_scan=args.live_scan,
+        framer=framer,
     )
     try:
         server.start()
@@ -1381,9 +1422,12 @@ async def _run_series_detect(
     unit: int,
     timeout: float,
     args: argparse.Namespace,
+    framer: str = "socket",
 ) -> int:
     """Connect, probe D1001, and print / save detected model."""
-    async with AsyncDeltaPLC(host, port=port, unit=unit, timeout=timeout, series="auto") as plc:
+    async with AsyncDeltaPLC(
+        host, port=port, unit=unit, timeout=timeout, series="auto", framer=framer
+    ) as plc:
         detected = plc.detected_profile
         if detected is None:
             raise DeltaValueError("could not detect PLC model from D1001")
@@ -1399,9 +1443,9 @@ async def _run_series_detect(
 def _cmd_series_detect(args: argparse.Namespace) -> int:
     """Implement ``deltactl series-detect``."""
     parser: argparse.ArgumentParser = args._parser
-    host, port, unit, timeout, _series, _strict_series = _common_settings(args, parser)
+    host, port, unit, timeout, _series, _strict_series, framer = _common_settings(args, parser)
     try:
-        return asyncio.run(_run_series_detect(host, port, unit, timeout, args))
+        return asyncio.run(_run_series_detect(host, port, unit, timeout, args, framer=framer))
     except (DeltaPLCError, OSError, asyncio.TimeoutError) as exc:
         return _fail(exc, 1)
 
