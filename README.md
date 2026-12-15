@@ -1,6 +1,6 @@
 # Delta DVP PLC Driver & CLI (deltactl)
 
-A production-ready, cross-platform Python library and bench CLI for Delta DVP PLCs over Modbus TCP.
+A production-ready, cross-platform Python library and bench CLI for Delta DVP PLCs over Modbus TCP and serial RS-232/RS-485 COM ports.
 
 Tested against physical **Delta DVP-12SE** hardware and designed for SCADA/HMI backends (FastAPI, WebSockets, PyQt, Tkinter) and automation bench diagnostics.
 
@@ -16,12 +16,13 @@ Tested against physical **Delta DVP-12SE** hardware and designed for SCADA/HMI b
 - **Telemetry Poller:** Multi-tag polling with coalescing, deadband filtering, report-by-exception (RBE), configurable heartbeat snapshots, and NDJSON/CSV streaming.
 - **Bench Diagnostic CLI (`deltactl`):** Register reads, writes, live watching, passive/active network link diagnostics (`deltactl doctor`), direct-Ethernet host setup (`deltactl net-setup`), and an accurate local mock simulator (`deltactl mock`).
 - **Modbus Framers:** Standard Modbus TCP (`framer="socket"`, the default) plus Modbus ASCII-over-TCP (`framer="ascii"`) for the WPLSoft `DVPSimulator` bench transport — see [Modbus ASCII-over-TCP](#modbus-ascii-over-tcp-framerascii-dvpsimulator) below.
+- **Serial COM Ports (RS-232/RS-485):** Native serial support via a COM port (`serial_port="COM3"`), with the Delta DVP factory default Modbus ASCII 9600 7E1 or Modbus RTU (typically 8N1) — see [Serial COM ports](#serial-com-ports-rs-232--rs-485) below.
 
 ---
 
 ## Installation
 
-Requires **Python ≥ 3.10** and pins `pymodbus>=3.16.1,<4` (Modbus datastore and client API stability).
+Requires **Python ≥ 3.10** and pins `pymodbus>=3.16.1,<4` (Modbus datastore and client API stability) plus `pyserial>=3.5` (serial/COM port support).
 
 ```bash
 # Clone the repository
@@ -110,6 +111,25 @@ deltactl read D0 --series SS2 --strict-series --host 192.168.1.5
 deltactl read D1000 --host 127.0.0.1 --port 10000 --framer ascii
 deltactl series-detect --host 127.0.0.1 --port 10000 --framer ascii
 deltactl doctor --host 127.0.0.1 --port 10000 --framer ascii
+
+# Serial RS-232/RS-485 COM port (Delta factory default: ASCII 9600 7E1; see below)
+deltactl read D1000 --serial-port COM3
+deltactl read D1000 --serial-port COM3 --framer rtu --baudrate 9600 --bytesize 8 --parity N --stopbits 1
+deltactl doctor --serial-port COM3
+deltactl series-detect --serial-port COM3 --framer rtu
+```
+
+```python
+from deltactl import DeltaPLC
+
+# Serial COM port: Delta DVP factory COM default is Modbus ASCII 9600 7E1.
+# Specify serial_port instead of host (they are mutually exclusive).
+with DeltaPLC(serial_port="COM3") as plc:  # framer="ascii", 9600 7E1 by default
+    print(plc.read("D1000"))
+
+# Modbus RTU over serial (typically 8N1):
+with DeltaPLC(serial_port="COM3", framer="rtu") as plc:
+    plc.write("D9000", 42)
 ```
 
 ---
@@ -146,9 +166,75 @@ Notes:
   framers must match, otherwise requests time out.
 - Simulator lifecycle (start, download, stop, any 60 s cap) stays in
   WPLSoft/MCP tooling — `deltactl` only connects to an already-running simulator.
-- Any `framer` value other than `"socket"`/`"ascii"` is rejected
+- Any `framer` value other than `"socket"`/`"ascii"` is rejected for TCP
   (`DeltaValueError` in Python, exit code 2 from the CLI). The normalized value is
   exposed as `AsyncDeltaPLC.framer` / `DeltaPLC.framer` / `MockServer.framer`.
+
+---
+
+## Serial COM Ports (RS-232 / RS-485)
+
+`deltactl` also talks to a DVP over a physical serial COM port (USB-RS-232 or
+USB/PCI RS-485 adapter) using `pyserial`. Specify `serial_port` **instead of**
+`host` — the two are mutually exclusive in the Python API and on the CLI
+(specify exactly one transport).
+
+The Delta DVP factory-default COM protocol is **Modbus ASCII at 9600 baud,
+7 data bits, even parity, 1 stop bit (7E1)**, so a serial client with no
+explicit framer defaults to ASCII. Modbus RTU setups commonly use 9600 8N1.
+
+| Parameter | Default (serial) | Notes |
+|---|---|---|
+| `framer` | `"ascii"` (7E1) | `"rtu"` for Modbus RTU (8N1); `"socket"` is TCP-only and rejected for serial |
+| `baudrate` | `9600` | Integer > 0 |
+| `bytesize` | `7` for ASCII, `8` for RTU | `7` or `8` |
+| `parity` | `"E"` for ASCII, `"N"` for RTU | `"N"`, `"E"`, or `"O"` (case-insensitive) |
+| `stopbits` | `1` | `1` or `2` |
+| `handle_local_echo` | `False` | Set `--local-echo`/`True` when your RS-232 dongle echoes transmitted bytes back |
+
+```python
+import asyncio
+from deltactl import AsyncDeltaPLC, DeltaPLC
+
+
+# Async, factory-default ASCII 7E1:
+async def main():
+    async with AsyncDeltaPLC(serial_port="COM3") as plc:
+        print(plc.transport, plc.framer, plc.bytesize, plc.parity)  # serial ascii 7 E
+        print(await plc.read("D1000"))
+
+
+asyncio.run(main())
+
+# Sync, Modbus RTU 8N1 on /dev/ttyUSB0 (Linux/macOS):
+with DeltaPLC(serial_port="/dev/ttyUSB0", framer="rtu", baudrate=9600) as plc:
+    plc.write("D9000", 42)
+    print(plc.read("D9000"))
+```
+
+CLI flags mirror the Python parameters (`--port`/`DELTA_PLC_PORT` stays the TCP
+port and is never reused for serial):
+
+```bash
+deltactl read D1000 --serial-port COM3
+deltactl read D1000 --serial-port COM3 --framer rtu --baudrate 19200 --bytesize 8 --parity N --stopbits 1
+deltactl write D9000 42 --serial-port COM3 --local-echo
+deltactl watch D1000 --count 1 --serial-port COM3 --framer rtu --json
+deltactl series-detect --serial-port COM3
+deltactl doctor --serial-port COM3 --framer rtu
+# RS-485 note: --scan (TCP subnet scan) and net-setup are Ethernet-only and
+# reject --serial-port.
+```
+
+Transport precedence: an explicit `--host` or `--serial-port` flag wins over
+env/config values for the other transport; setting both env vars
+(`DELTA_PLC_HOST` + `DELTA_PLC_SERIAL_PORT`) or both config keys is an error.
+Serial JSON output includes `"transport": "serial"` and `"serial_port"` (and
+the serial settings) instead of TCP `host`/`port`. `doctor` in serial mode
+skips the Ethernet checks, verifies the COM port, then probes the PLC with
+serial troubleshooting hints (port busy/WPLSoft open, baudrate, 7E1 vs 8N1,
+RS-485 wiring, unit ID) on failure; passive `doctor` also enumerates available
+COM ports in a `serial_ports` check.
 
 ---
 
@@ -404,6 +490,11 @@ deltactl doctor --host 192.168.1.5 --strict
 
 # Discover active PLCs across a subnet (opt-in concurrency probe)
 deltactl doctor --scan 192.168.1.0/24
+
+# Serial COM port check (skips Ethernet checks; enumerates COM ports in passive mode)
+deltactl doctor --serial-port COM3
+deltactl doctor --serial-port COM3 --framer rtu --baudrate 9600 --bytesize 8 --parity N
+deltactl doctor   # passive: also lists available serial/COM ports
 ```
 
 ### Subnet Alignment Hints
@@ -530,7 +621,13 @@ HIL write tests will **never** touch inputs, outputs (`Y`), or system control re
 | `DELTA_PLC_UNIT` | Modbus Unit ID / Slave ID | `1` |
 | `DELTA_PLC_TIMEOUT` | Network socket timeout in seconds | `2.0` |
 | `DELTA_PLC_SERIES` | Target PLC hardware profile name or alias | `auto` |
-| `DELTA_PLC_FRAMER` | Modbus TCP framer: `socket` (default) or `ascii` (DVPSimulator bench transport) | `socket` |
+| `DELTA_PLC_FRAMER` | Modbus framer: `socket` (TCP default), `ascii` (DVPSimulator bench transport; serial default), or `rtu` (serial only) | `socket` (TCP) / `ascii` (serial) |
+| `DELTA_PLC_SERIAL_PORT` | Serial COM port (e.g. `COM3`, `/dev/ttyUSB0`); selects serial transport instead of `DELTA_PLC_HOST` | *(Unset)* |
+| `DELTA_PLC_BAUDRATE` | Serial baud rate | `9600` |
+| `DELTA_PLC_BYTESIZE` | Serial data bits (`7` or `8`) | Framer default (ASCII `7`, RTU `8`) |
+| `DELTA_PLC_PARITY` | Serial parity (`N`/`E`/`O`) | Framer default (ASCII `E`, RTU `N`) |
+| `DELTA_PLC_STOPBITS` | Serial stop bits (`1` or `2`) | `1` |
+| `DELTA_PLC_LOCAL_ECHO` | Discard serial local echo from the dongle (`true`/`1`/flag) | `false` |
 | `DELTA_PLC_HIL_HOST` | Host address for HIL test execution | *(Unset: HIL tests skipped)* |
 | `DELTA_PLC_HIL_UNIT` | Unit ID for HIL test execution | `1` |
 | `DELTA_PLC_HIL_WRITES` | Set to `1` to enable scratch writes in HIL tests | `0` (disabled) |
@@ -567,6 +664,12 @@ CLI flags (e.g. `--host`, `--port`, `--series`, `--framer`) always take preceden
     wired link shown by `doctor`.
 - **PLC Stops Answering Entirely:**
   - Delta DVP Ethernet stacks may crash when subjected to malformed raw packets or socket exhaustion. Power-cycle the PLC unit.
+- **Serial/COM port errors (`could not connect to COM3`, timeouts):**
+  - Confirm the port exists (`deltactl doctor` enumerates COM ports; `doctor --serial-port COM3` verifies one) and is not held by WPLSoft/ISPSoft or another serial monitor — close them and retry.
+  - Match the PLC COM settings: factory default is Modbus ASCII 9600 7E1; RTU setups commonly use 9600 8N1. A framer/settings mismatch times out silently.
+  - For RS-485, check TX/RX polarity, common/shield grounding, termination and biasing, and the PLC station/unit ID.
+  - If a USB dongle echoes its own transmissions, retry with `handle_local_echo=True` / `--local-echo`.
+  - `pyserial is required...`: install with `pip install "pyserial>=3.5"`.
 
 ---
 

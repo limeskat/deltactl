@@ -19,10 +19,13 @@ import io
 import ipaddress
 import json
 import logging
+import math
+import os
 import re
 import sys
 from collections.abc import Sequence
-from typing import Any, Literal, overload
+from dataclasses import dataclass
+from typing import Any
 
 from . import __version__
 from .addressing import View, expand_tags, parse_raw, parse_tag, validate_span
@@ -54,7 +57,7 @@ from .packing import DType, encode_values, mask_u16
 from .planning import Tag, make_tag, plan_chunks
 from .poller import CsvWriter, FrameWriter, NdjsonWriter, TableWriter, TagPoller
 from .profiles import SeriesProfile, get_profile
-from .transport import AsyncDeltaPLC, resolve_framer
+from .transport import AsyncDeltaPLC, resolve_framer, validate_serial_settings
 
 __all__ = ["build_parser", "main"]
 
@@ -99,18 +102,40 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("global options")
     group.add_argument("--host", metavar="HOST", default=argparse.SUPPRESS)
     group.add_argument("--port", type=int, metavar="PORT", default=argparse.SUPPRESS)
+    group.add_argument(
+        "--serial-port",
+        metavar="PORT",
+        default=argparse.SUPPRESS,
+        help="serial COM port for RS-232/RS-485 Modbus (e.g. COM3); selects serial transport",
+    )
+    group.add_argument("--baudrate", type=int, metavar="BAUD", default=argparse.SUPPRESS)
+    group.add_argument(
+        "--bytesize", type=int, choices=(7, 8), metavar="BITS", default=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--parity",
+        type=str.upper,
+        choices=("N", "E", "O"),
+        metavar="PARITY",
+        default=argparse.SUPPRESS,
+        help="serial parity: N (none), E (even), or O (odd)",
+    )
+    group.add_argument(
+        "--stopbits", type=int, choices=(1, 2), metavar="BITS", default=argparse.SUPPRESS
+    )
+    group.add_argument("--local-echo", action="store_true", default=argparse.SUPPRESS)
     group.add_argument("--unit", type=int, metavar="ID", default=argparse.SUPPRESS)
     group.add_argument("--timeout", type=float, metavar="SECONDS", default=argparse.SUPPRESS)
     group.add_argument("--series", metavar="SERIES", default=argparse.SUPPRESS)
     group.add_argument(
         "--framer",
         type=str.lower,
-        choices=("socket", "ascii"),
+        choices=("socket", "ascii", "rtu"),
         default=argparse.SUPPRESS,
         metavar="FRAMER",
         help=(
-            "Modbus TCP framer: socket (default) or ascii "
-            "(development/bench transport for WPLSoft DVPSimulator over TCP)"
+            "Modbus framer: socket (TCP default), ascii (ASCII-over-TCP for "
+            "WPLSoft DVPSimulator and serial default 7E1), or rtu (serial RTU, typically 8N1)"
         ),
     )
     group.add_argument("--strict-series", action="store_true", default=argparse.SUPPRESS)
@@ -524,56 +549,202 @@ def _configure_logging(args: argparse.Namespace) -> None:
 # -- global option resolution ---------------------------------------------
 
 
-def _resolve_framer_setting(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+def _resolve_framer_setting(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, *, transport: str = "tcp"
+) -> str:
     """Resolve and validate the framer with flag > env > config > default.
 
-    An empty value means ``"socket"`` (like an empty ``series`` means ``"auto"``);
-    anything other than ``socket``/``ascii`` is a usage error via ``parser.error``,
-    matching the unknown-series handling in :func:`_common_settings`.
+    An empty value means the transport default (``"socket"`` for TCP, like an
+    empty ``series`` means ``"auto"``); anything invalid for *transport* is a
+    usage error via ``parser.error``, matching the unknown-series handling in
+    :func:`_connection_settings`.
     """
-    raw = resolve_setting(args, "framer", "DELTA_PLC_FRAMER", "framer", "socket")
-    if not raw:
-        raw = "socket"
+    default = "socket" if transport == "tcp" else "ascii"
+    raw = resolve_setting(args, "framer", "DELTA_PLC_FRAMER", "framer", default)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = default
     try:
-        framer, _framer_type = resolve_framer(str(raw))
+        framer, _framer_type = resolve_framer(str(raw), transport=transport)
     except DeltaValueError:
-        parser.error(f"unknown framer '{raw}'")
+        parser.error(
+            f"unknown framer '{raw}': invalid choice '{str(raw).strip().lower()}' "
+            f"for transport '{transport}'"
+        )
     return framer
 
 
-@overload
-def _common_settings(
+@dataclass(frozen=True)
+class _ConnectionSettings:
+    """Fully resolved global CLI settings for one command invocation."""
+
+    host: str | None
+    port: int
+    unit: int
+    timeout: float
+    series: str
+    strict_series: bool
+    framer: str
+    transport: str | None
+    serial_port: str | None
+    baudrate: int
+    bytesize: int
+    parity: str
+    stopbits: int
+    handle_local_echo: bool
+
+
+def _clean_setting(value: Any) -> str | None:
+    """Strip *value* to a non-empty string, else ``None``."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _parse_bool_setting(
+    raw: Any, parser: argparse.ArgumentParser, env: str = "DELTA_PLC_LOCAL_ECHO"
+) -> bool:
+    """Parse a boolean env/config value, else ``parser.error``."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on", "y"):
+        return True
+    if text in ("0", "false", "no", "off", "n", ""):
+        return False
+    parser.error(f"invalid {env}={raw!r}: expected a boolean (true/false, 1/0)")
+    return False  # pragma: no cover - parser.error raises
+
+
+def _serial_int_setting(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
-    *,
-    required: Literal[True] = True,
-) -> tuple[str, int, int, float, str, bool, str]: ...
+    attr: str,
+    env: str,
+    key: str,
+    default: int,
+) -> int:
+    """Resolve an integer serial setting, else ``parser.error``."""
+    raw = resolve_setting(args, attr, env, key, default)
+    if isinstance(raw, bool):
+        parser.error(f"invalid {env}={raw!r}: expected an integer")
+    try:
+        return int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        parser.error(f"invalid {env}={raw!r}: expected an integer")
+    return default  # pragma: no cover - parser.error raises
 
 
-@overload
-def _common_settings(
-    args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    *,
-    required: Literal[False],
-) -> tuple[str | None, int, int, float, str, bool, str]: ...
-
-
-def _common_settings(
+def _connection_settings(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
     *,
     required: bool = True,
-) -> tuple[str | None, int, int, float, str, bool, str]:
+) -> _ConnectionSettings:
     """Resolve common settings with flag > env > config > default.
 
-    Returns ``(host, port, unit, timeout, series, strict_series, framer)``.
+    Transport selection: an explicit ``--host``/``--serial-port`` flag always
+    wins over env/config counterparts; both flags together are an error.
+    Without flags, env wins over config, and both being set at the same level
+    (both env vars, or both config keys) is an ambiguous-config error.
     """
-    host = resolve_setting(args, "host", "DELTA_PLC_HOST", "host", None)
-    if not host:
-        if required:
-            parser.error("--host is required (or set DELTA_PLC_HOST)")
-        host = None
+    flag_host = _clean_setting(getattr(args, "host", None))
+    flag_serial = _clean_setting(getattr(args, "serial_port", None))
+    if flag_host is not None and flag_serial is not None:
+        parser.error("--host and --serial-port are mutually exclusive: specify only one transport")
+    env_host = _clean_setting(os.environ.get("DELTA_PLC_HOST"))
+    env_serial = _clean_setting(os.environ.get("DELTA_PLC_SERIAL_PORT"))
+    config_data = load_config()
+    cfg_host = _clean_setting(config_data.get("host"))
+    cfg_serial = _clean_setting(config_data.get("serial_port"))
+
+    transport: str | None = None
+    host: str | None = None
+    serial_port: str | None = None
+    if flag_serial is not None:
+        transport, serial_port = "serial", flag_serial
+    elif flag_host is not None:
+        transport, host = "tcp", flag_host
+    elif env_host is not None and env_serial is not None:
+        parser.error(
+            "both DELTA_PLC_HOST and DELTA_PLC_SERIAL_PORT are set: "
+            "specify only one transport (--host or --serial-port)"
+        )
+    elif env_serial is not None:
+        transport, serial_port = "serial", env_serial
+    elif env_host is not None:
+        transport, host = "tcp", env_host
+    elif cfg_host is not None and cfg_serial is not None:
+        parser.error(
+            "both host and serial_port are set in the config file: "
+            "specify only one transport (--host or --serial-port)"
+        )
+    elif cfg_serial is not None:
+        transport, serial_port = "serial", cfg_serial
+    elif cfg_host is not None:
+        transport, host = "tcp", cfg_host
+
+    if transport is None and required:
+        parser.error(
+            "--host is required (or set DELTA_PLC_HOST) "
+            "or --serial-port is required (or set DELTA_PLC_SERIAL_PORT)"
+        )
+
+    effective_transport = transport or "tcp"
+    raw_framer = resolve_setting(args, "framer", "DELTA_PLC_FRAMER", "framer", None)
+    if raw_framer is None or (isinstance(raw_framer, str) and not raw_framer.strip()):
+        framer = "ascii" if effective_transport == "serial" else "socket"
+    else:
+        try:
+            framer, _framer_type = resolve_framer(str(raw_framer), transport=effective_transport)
+        except DeltaValueError:
+            parser.error(
+                f"unknown framer '{raw_framer}': invalid choice "
+                f"'{str(raw_framer).strip().lower()}' for transport '{effective_transport}'"
+            )
+
+    baudrate = _serial_int_setting(args, parser, "baudrate", "DELTA_PLC_BAUDRATE", "baudrate", 9600)
+    bytesize_raw = resolve_setting(args, "bytesize", "DELTA_PLC_BYTESIZE", "bytesize", None)
+    bytesize: int | None
+    if bytesize_raw is None or (isinstance(bytesize_raw, str) and not bytesize_raw.strip()):
+        bytesize = None
+    elif isinstance(bytesize_raw, bool):
+        parser.error(f"invalid DELTA_PLC_BYTESIZE={bytesize_raw!r}: expected 7 or 8")
+        bytesize = None
+    else:
+        try:
+            bytesize = int(bytesize_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            parser.error(f"invalid DELTA_PLC_BYTESIZE={bytesize_raw!r}: expected 7 or 8")
+            bytesize = None
+    parity_raw = resolve_setting(args, "parity", "DELTA_PLC_PARITY", "parity", None)
+    parity: str | None
+    if parity_raw is None or (isinstance(parity_raw, str) and not parity_raw.strip()):
+        parity = None
+    else:
+        parity = str(parity_raw).strip().upper()
+    stopbits = _serial_int_setting(args, parser, "stopbits", "DELTA_PLC_STOPBITS", "stopbits", 1)
+    if getattr(args, "local_echo", False):
+        handle_local_echo = True
+    else:
+        handle_local_echo = _parse_bool_setting(
+            resolve_setting(args, "local_echo", "DELTA_PLC_LOCAL_ECHO", "local_echo", False),
+            parser,
+        )
+    try:
+        baudrate_v, bytesize_v, parity_v, stopbits_v, local_echo_v = validate_serial_settings(
+            framer,
+            baudrate=baudrate,
+            bytesize=bytesize,
+            parity=parity,
+            stopbits=stopbits,
+            handle_local_echo=handle_local_echo,
+        )
+    except DeltaValueError as exc:
+        parser.error(str(exc))
+
     port = _resolve_int(args, "port", "DELTA_PLC_PORT", "port", 502)
     unit = _resolve_int(args, "unit", "DELTA_PLC_UNIT", "unit", 1)
     timeout = _resolve_float(args, "timeout", "DELTA_PLC_TIMEOUT", "timeout", 2.0)
@@ -586,8 +757,53 @@ def _common_settings(
             get_profile(series)
         except (ValueError, DeltaValueError):
             parser.error(f"unknown series '{series}'")
-    framer = _resolve_framer_setting(args, parser)
-    return host, port, unit, timeout, series, strict_series, framer
+    return _ConnectionSettings(
+        host=host,
+        port=port,
+        unit=unit,
+        timeout=timeout,
+        series=str(series),
+        strict_series=strict_series,
+        framer=framer,
+        transport=transport,
+        serial_port=serial_port,
+        baudrate=baudrate_v,
+        bytesize=bytesize_v,
+        parity=parity_v,
+        stopbits=stopbits_v,
+        handle_local_echo=local_echo_v,
+    )
+
+
+# Backwards-compatible alias for the pre-serial resolver name.
+_common_settings = _connection_settings
+
+
+def _require_transport(settings: _ConnectionSettings, parser: argparse.ArgumentParser) -> None:
+    """Error when neither a TCP host nor a serial port was resolved."""
+    if settings.transport is None:
+        parser.error(
+            "--host is required (or set DELTA_PLC_HOST) "
+            "or --serial-port is required (or set DELTA_PLC_SERIAL_PORT)"
+        )
+
+
+def _client_kwargs(settings: _ConnectionSettings) -> dict[str, Any]:
+    """Keyword arguments shared by ``DeltaPLC``/``AsyncDeltaPLC`` construction."""
+    return {
+        "port": settings.port,
+        "serial_port": settings.serial_port,
+        "baudrate": settings.baudrate,
+        "bytesize": settings.bytesize,
+        "parity": settings.parity,
+        "stopbits": settings.stopbits,
+        "handle_local_echo": settings.handle_local_echo,
+        "unit": settings.unit,
+        "timeout": settings.timeout,
+        "series": settings.series,
+        "strict_series": settings.strict_series,
+        "framer": settings.framer,
+    }
 
 
 def _resolve_int(args: argparse.Namespace, attr: str, env: str, key: str, default: int) -> int:
@@ -643,10 +859,8 @@ def _cmd_read(args: argparse.Namespace) -> int:
     if raw is None and raw_type is not None:
         parser.error("--raw-type requires --raw")
 
-    host, port, unit, timeout, series, strict_series, framer = _common_settings(
-        args, parser, required=False
-    )
-    configured_profile = get_profile(series) if series != "auto" else None
+    settings = _connection_settings(args, parser, required=False)
+    configured_profile = get_profile(settings.series) if settings.series != "auto" else None
 
     if raw is not None:
         tag_texts = [parse_raw(raw, raw_type or "d", profile=configured_profile).display]
@@ -675,27 +889,18 @@ def _cmd_read(args: argparse.Namespace) -> int:
             raise DeltaValueError(f"{tag.name} is a D word bit; --count is not supported")
         plan_chunks(tag.address, tag.width, value_count, profile=configured_profile)
 
-    if not host:
-        parser.error("--host is required (or set DELTA_PLC_HOST)")
+    _require_transport(settings, parser)
 
     use_json = bool(getattr(args, "json", False))
 
-    with DeltaPLC(
-        host,
-        port=port,
-        unit=unit,
-        timeout=timeout,
-        series=series,
-        strict_series=strict_series,
-        framer=framer,
-    ) as plc:
+    with DeltaPLC(settings.host, **_client_kwargs(settings)) as plc:
         if single:
             values = _read_one(plc, resolved[0], value_count)
             results = [(resolved[0].name, values)]
         else:
             results = _read_many(plc, resolved)
 
-    _emit_read(results, host, port, unit, use_json)
+    _emit_read(results, settings, use_json)
     return 0
 
 
@@ -729,19 +934,35 @@ def _read_name(tag: Tag) -> str:
 
 
 def _emit_read(
-    results: Sequence[tuple[str, Any]], host: str, port: int, unit: int, use_json: bool
+    results: Sequence[tuple[str, Any]], settings: _ConnectionSettings, use_json: bool
 ) -> None:
     """Print a read result as JSON or one ``NAME = value`` line per value."""
     if use_json:
-        payload = {
-            "host": host,
-            "port": port,
-            "unit": unit,
-            "ts": _timestamp(),
-            "values": {
-                name: (values[0] if len(values) == 1 else list(values)) for name, values in results
-            },
+        values_payload = {
+            name: (values[0] if len(values) == 1 else list(values)) for name, values in results
         }
+        if settings.transport == "serial":
+            payload: dict[str, Any] = {
+                "transport": "serial",
+                "serial_port": settings.serial_port,
+                "baudrate": settings.baudrate,
+                "bytesize": settings.bytesize,
+                "parity": settings.parity,
+                "stopbits": settings.stopbits,
+                "framer": settings.framer,
+                "unit": settings.unit,
+                "ts": _timestamp(),
+                "values": values_payload,
+            }
+        else:
+            payload = {
+                "transport": "tcp",
+                "host": settings.host,
+                "port": settings.port,
+                "unit": settings.unit,
+                "ts": _timestamp(),
+                "values": values_payload,
+            }
         print(json.dumps(payload))
         return
     for name, values in results:
@@ -767,10 +988,8 @@ def _cmd_write(args: argparse.Namespace) -> int:
     if raw is None and raw_type is not None:
         parser.error("--raw-type requires --raw")
 
-    host, port, unit, timeout, series, strict_series, framer = _common_settings(
-        args, parser, required=False
-    )
-    configured_profile = get_profile(series) if series != "auto" else None
+    settings = _connection_settings(args, parser, required=False)
+    configured_profile = get_profile(settings.series) if settings.series != "auto" else None
 
     if raw is not None:
         tag_text = parse_raw(raw, raw_type or "d", profile=configured_profile).display
@@ -810,21 +1029,12 @@ def _cmd_write(args: argparse.Namespace) -> int:
         _emit_dry_run(frames, bool(getattr(args, "json", False)))
         return 0
 
-    if not host:
-        parser.error("--host is required (or set DELTA_PLC_HOST)")
+    _require_transport(settings, parser)
 
-    with DeltaPLC(
-        host,
-        port=port,
-        unit=unit,
-        timeout=timeout,
-        series=series,
-        strict_series=strict_series,
-        framer=framer,
-    ) as plc:
+    with DeltaPLC(settings.host, **_client_kwargs(settings)) as plc:
         _perform_write(plc, tag, values, explicit)
 
-    _emit_write(tag.name, display, bool(getattr(args, "json", False)))
+    _emit_write(tag.name, display, bool(getattr(args, "json", False)), settings)
     return 0
 
 
@@ -930,11 +1140,28 @@ def _emit_dry_run(frames: Sequence[dict[str, Any]], use_json: bool) -> None:
         )
 
 
-def _emit_write(name: str, values: Sequence[Any], use_json: bool) -> None:
+def _emit_write(
+    name: str,
+    values: Sequence[Any],
+    use_json: bool,
+    settings: _ConnectionSettings | None = None,
+) -> None:
     """Print a successful write as JSON or ``NAME = value`` line(s)."""
     if use_json:
-        payload: Any = values[0] if len(values) == 1 else list(values)
-        print(json.dumps({"wrote": {name: payload}}))
+        payload_value: Any = values[0] if len(values) == 1 else list(values)
+        payload: dict[str, Any] = {"wrote": {name: payload_value}}
+        if settings is not None and settings.transport == "serial":
+            payload = {
+                "transport": "serial",
+                "serial_port": settings.serial_port,
+                "baudrate": settings.baudrate,
+                "bytesize": settings.bytesize,
+                "parity": settings.parity,
+                "stopbits": settings.stopbits,
+                "framer": settings.framer,
+                "wrote": {name: payload_value},
+            }
+        print(json.dumps(payload))
         return
     if len(values) == 1:
         print(f"{name} = {_format_value(values[0])}")
@@ -964,8 +1191,32 @@ async def _watch(
     return await poller.run(duration=args.duration, count=args.count, writer=writer)
 
 
+class _EnrichingNdjsonWriter(NdjsonWriter):
+    """NDJSON writer that merges per-frame transport metadata into each line."""
+
+    def __init__(self, stream: Any, extra: dict[str, Any]) -> None:
+        super().__init__(stream)
+        self._extra = extra
+
+    def write(self, frame: Any) -> None:
+        """Serialize *frame* plus the extra metadata as one JSON line."""
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, float):
+                return value if math.isfinite(value) else None
+            if isinstance(value, dict):
+                return {key: clean(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [clean(item) for item in value]
+            return value
+
+        payload = clean({**frame.to_dict(), **self._extra})
+        self._stream.write(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
+        self.flush()
+
+
 async def _run_watch(
-    host: str,
+    host: str | None,
     port: int,
     unit: int,
     timeout: float,
@@ -974,12 +1225,25 @@ async def _run_watch(
     writer: FrameWriter,
     series: str = "auto",
     strict_series: bool = False,
-    framer: str = "socket",
+    framer: str | None = None,
+    *,
+    serial_port: str | None = None,
+    baudrate: int = 9600,
+    bytesize: int | None = None,
+    parity: str | None = None,
+    stopbits: int = 1,
+    handle_local_echo: bool = False,
 ) -> int:
     """Run the watch loop inside an :class:`AsyncDeltaPLC` context."""
     async with AsyncDeltaPLC(
         host,
         port=port,
+        serial_port=serial_port,
+        baudrate=baudrate,
+        bytesize=bytesize,
+        parity=parity,
+        stopbits=stopbits,
+        handle_local_echo=handle_local_echo,
         unit=unit,
         timeout=timeout,
         series=series,
@@ -1012,10 +1276,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if args.heartbeat < 0:
         parser.error("--heartbeat must be non-negative")
 
-    host, port, unit, timeout, series, strict_series, framer = _common_settings(
-        args, parser, required=False
-    )
-    configured_profile = get_profile(series) if series != "auto" else None
+    settings = _connection_settings(args, parser, required=False)
+    configured_profile = get_profile(settings.series) if settings.series != "auto" else None
 
     dtype = getattr(args, "dtype", None)
     tag_texts = expand_tags(args.tags, profile=configured_profile)
@@ -1037,13 +1299,26 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             seen_names.add(tag.name)
             tags.append(tag)
 
-    if not host:
-        parser.error("--host is required (or set DELTA_PLC_HOST)")
+    _require_transport(settings, parser)
 
     names = [tag.name for tag in tags]
     writer: FrameWriter
     if fmt == "ndjson":
-        writer = NdjsonWriter(sys.stdout)
+        if settings.transport == "serial":
+            writer = _EnrichingNdjsonWriter(
+                sys.stdout,
+                {
+                    "transport": "serial",
+                    "serial_port": settings.serial_port,
+                    "baudrate": settings.baudrate,
+                    "bytesize": settings.bytesize,
+                    "parity": settings.parity,
+                    "stopbits": settings.stopbits,
+                    "framer": settings.framer,
+                },
+            )
+        else:
+            writer = NdjsonWriter(sys.stdout)
     elif fmt == "csv":
         if hasattr(sys.stdout, "reconfigure"):
             with contextlib.suppress(AttributeError, io.UnsupportedOperation):
@@ -1055,16 +1330,22 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     try:
         asyncio.run(
             _run_watch(
-                host,
-                port,
-                unit,
-                timeout,
+                settings.host,
+                settings.port,
+                settings.unit,
+                settings.timeout,
                 tags,
                 args,
                 writer,
-                series=series,
-                strict_series=strict_series,
-                framer=framer,
+                series=settings.series,
+                strict_series=settings.strict_series,
+                framer=settings.framer,
+                serial_port=settings.serial_port,
+                baudrate=settings.baudrate,
+                bytesize=settings.bytesize,
+                parity=settings.parity,
+                stopbits=settings.stopbits,
+                handle_local_echo=settings.handle_local_echo,
             )
         )
         return 0
@@ -1087,23 +1368,29 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     parser: argparse.ArgumentParser = args._parser
     if getattr(args, "strict_series", False):
         parser.error("--strict-series cannot be used with doctor; use --strict instead")
-    host, port, unit, timeout, series, _strict_series, framer = _common_settings(
-        args, parser, required=False
-    )
+    settings = _connection_settings(args, parser, required=False)
     strict = bool(getattr(args, "strict", False))
     scan = getattr(args, "scan", None)
+    if settings.transport == "serial" and scan is not None:
+        parser.error("--scan cannot be used with --serial-port (serial COM transport)")
     use_json = bool(getattr(args, "json", False))
 
     report = asyncio.run(
         run_doctor(
-            host,
-            port=port,
-            unit=unit,
+            settings.host,
+            port=settings.port,
+            serial_port=settings.serial_port,
+            baudrate=settings.baudrate,
+            bytesize=settings.bytesize,
+            parity=settings.parity,
+            stopbits=settings.stopbits,
+            handle_local_echo=settings.handle_local_echo,
+            unit=settings.unit,
             scan=scan,
             strict=strict,
-            timeout=timeout,
-            series=series,
-            framer=framer,
+            timeout=settings.timeout,
+            series=settings.series,
+            framer=settings.framer,
         )
     )
     if use_json:
@@ -1221,11 +1508,14 @@ def _confirm(prompt: str) -> bool:
 
 
 def _cmd_net_setup(args: argparse.Namespace) -> int:
-    """Implement ``deltactl net-setup``."""
+    """Implement ``deltactl net-setup`` (TCP/Ethernet only)."""
     parser: argparse.ArgumentParser = args._parser
-    host, port, unit, timeout, _series, _strict_series, _framer = _common_settings(
-        args, parser, required=False
-    )
+    if _clean_setting(getattr(args, "serial_port", None)) is not None:
+        parser.error("--serial-port cannot be used with net-setup (TCP/Ethernet only)")
+    settings = _connection_settings(args, parser, required=False)
+    if settings.transport == "serial":
+        parser.error("--serial-port cannot be used with net-setup (TCP/Ethernet only)")
+    host, port, unit, timeout = settings.host, settings.port, settings.unit, settings.timeout
     use_json = bool(getattr(args, "json", False))
     dry_run = bool(getattr(args, "dry_run", False))
     yes = bool(getattr(args, "yes", False))
@@ -1417,16 +1707,34 @@ def _cmd_config_clear(args: argparse.Namespace) -> int:
 
 
 async def _run_series_detect(
-    host: str,
+    host: str | None,
     port: int,
     unit: int,
     timeout: float,
     args: argparse.Namespace,
-    framer: str = "socket",
+    framer: str | None = None,
+    *,
+    serial_port: str | None = None,
+    baudrate: int = 9600,
+    bytesize: int | None = None,
+    parity: str | None = None,
+    stopbits: int = 1,
+    handle_local_echo: bool = False,
 ) -> int:
     """Connect, probe D1001, and print / save detected model."""
     async with AsyncDeltaPLC(
-        host, port=port, unit=unit, timeout=timeout, series="auto", framer=framer
+        host,
+        port=port,
+        serial_port=serial_port,
+        baudrate=baudrate,
+        bytesize=bytesize,
+        parity=parity,
+        stopbits=stopbits,
+        handle_local_echo=handle_local_echo,
+        unit=unit,
+        timeout=timeout,
+        series="auto",
+        framer=framer,
     ) as plc:
         detected = plc.detected_profile
         if detected is None:
@@ -1434,6 +1742,14 @@ async def _run_series_detect(
         raw = plc.detected_d1001
         fw_text = f" (firmware 0x{raw:04X})" if raw is not None else ""
         print(f"Detected model {detected.name}{fw_text}")
+        if plc.transport == "serial":
+            print(
+                f"Serial port {plc.serial_port} "
+                f"({plc.baudrate} baud, {plc.bytesize}{plc.parity}{plc.stopbits}, "
+                f"framer={plc.framer})"
+            )
+        elif getattr(args, "json", False):
+            print(json.dumps({"transport": "tcp", "host": plc.host, "port": plc.port}))
         if getattr(args, "save", False):
             save_config({"series": detected.name})
             print(f"Saved series '{detected.name}' to config")
@@ -1443,9 +1759,24 @@ async def _run_series_detect(
 def _cmd_series_detect(args: argparse.Namespace) -> int:
     """Implement ``deltactl series-detect``."""
     parser: argparse.ArgumentParser = args._parser
-    host, port, unit, timeout, _series, _strict_series, framer = _common_settings(args, parser)
+    settings = _connection_settings(args, parser)
     try:
-        return asyncio.run(_run_series_detect(host, port, unit, timeout, args, framer=framer))
+        return asyncio.run(
+            _run_series_detect(
+                settings.host,
+                settings.port,
+                settings.unit,
+                settings.timeout,
+                args,
+                framer=settings.framer,
+                serial_port=settings.serial_port,
+                baudrate=settings.baudrate,
+                bytesize=settings.bytesize,
+                parity=settings.parity,
+                stopbits=settings.stopbits,
+                handle_local_echo=settings.handle_local_echo,
+            )
+        )
     except (DeltaPLCError, OSError, asyncio.TimeoutError) as exc:
         return _fail(exc, 1)
 

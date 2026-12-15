@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient
 from pymodbus.exceptions import ConnectionException, ModbusException, ModbusIOException
 from pymodbus.framer import FramerType
 
@@ -58,29 +58,124 @@ from .profiles import (
     intersect_profiles,
 )
 
-__all__ = ["AsyncDeltaPLC", "GroupResult", "decode_group_values", "resolve_framer"]
+__all__ = [
+    "AsyncDeltaPLC",
+    "GroupResult",
+    "decode_group_values",
+    "resolve_framer",
+    "resolve_transport",
+    "validate_serial_settings",
+]
 
-_FRAMERS: dict[str, FramerType] = {
+_TCP_FRAMERS: dict[str, FramerType] = {
     "socket": FramerType.SOCKET,
     "ascii": FramerType.ASCII,
 }
 
+_SERIAL_FRAMERS: dict[str, FramerType] = {
+    "ascii": FramerType.ASCII,
+    "rtu": FramerType.RTU,
+}
 
-def resolve_framer(framer: str) -> tuple[str, FramerType]:
+
+def resolve_framer(framer: str, *, transport: str = "tcp") -> tuple[str, FramerType]:
     """Normalize *framer* to ``(name, FramerType)`` or raise ``DeltaValueError``.
 
-    Accepts ``"socket"`` (the default Modbus TCP MBAP framing) and ``"ascii"``
-    (Modbus ASCII-over-TCP, as used by the WPLSoft ``DVPSimulator``), matched
-    case-insensitively and ignoring surrounding whitespace.
+    For ``transport="tcp"`` (the default) accepts ``"socket"`` (the default
+    Modbus TCP MBAP framing) and ``"ascii"`` (Modbus ASCII-over-TCP, as used
+    by the WPLSoft ``DVPSimulator``). For ``transport="serial"`` accepts
+    ``"ascii"`` and ``"rtu"``. Matching is case-insensitive and ignores
+    surrounding whitespace.
     """
+    transport_normalized = str(transport).strip().lower() if transport is not None else ""
+    if transport_normalized not in ("tcp", "serial"):
+        raise DeltaValueError(f"invalid transport {transport!r}: expected 'tcp' or 'serial'")
     if isinstance(framer, FramerType):
         normalized = framer.value
     else:
         normalized = str(framer).strip().lower()
-    framer_type = _FRAMERS.get(normalized)
+    allowed = _TCP_FRAMERS if transport_normalized == "tcp" else _SERIAL_FRAMERS
+    framer_type = allowed.get(normalized)
     if framer_type is None:
-        raise DeltaValueError(f"invalid framer {framer!r}: expected 'socket' or 'ascii'")
+        expected = " or ".join(repr(name) for name in allowed)
+        raise DeltaValueError(
+            f"invalid framer {framer!r} for {transport_normalized} transport: expected {expected}"
+        )
     return normalized, framer_type
+
+
+def _clean_endpoint(value: str | None, name: str) -> str | None:
+    """Strip *value*, returning ``None`` for blanks and rejecting non-strings."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise DeltaValueError(f"{name} must be a non-empty string, got {value!r}")
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def resolve_transport(
+    host: str | None = None, serial_port: str | None = None
+) -> tuple[str, str | None, str | None]:
+    """Resolve ``(transport, host, serial_port)`` enforcing mutual exclusion.
+
+    Exactly one of *host* (TCP) or *serial_port* (serial COM) must be given
+    as a non-empty string; anything else raises ``DeltaValueError``.
+    """
+    host_clean = _clean_endpoint(host, "host")
+    serial_clean = _clean_endpoint(serial_port, "serial_port")
+    if host_clean is not None and serial_clean is not None:
+        raise DeltaValueError(
+            "host and serial_port are mutually exclusive: specify either host "
+            "(Modbus TCP) or serial_port (serial COM), not both"
+        )
+    if host_clean is None and serial_clean is None:
+        raise DeltaValueError(
+            "either host (Modbus TCP) or serial_port (serial COM port) is required"
+        )
+    if serial_clean is not None:
+        return "serial", None, serial_clean
+    return "tcp", host_clean, None
+
+
+def validate_serial_settings(
+    framer: str,
+    *,
+    baudrate: int = 9600,
+    bytesize: int | None = None,
+    parity: str | None = None,
+    stopbits: int = 1,
+    handle_local_echo: bool = False,
+) -> tuple[int, int, str, int, bool]:
+    """Validate serial parameters, resolving ``None`` bytesize/parity defaults.
+
+    Returns ``(baudrate, bytesize, parity, stopbits, handle_local_echo)`` with
+    concrete values: the Delta DVP factory COM default is Modbus ASCII at
+    9600 7E1, so ``"ascii"`` defaults to 7 data bits / even parity while
+    ``"rtu"`` (and ``"socket"`` placeholders) default to 8/N.
+    """
+    if isinstance(baudrate, bool) or not isinstance(baudrate, int) or baudrate <= 0:
+        raise DeltaValueError(f"invalid baudrate {baudrate!r}: expected an integer > 0")
+    is_ascii = str(framer).strip().lower() == "ascii"
+    if bytesize is None:
+        resolved_bytesize = 7 if is_ascii else 8
+    elif isinstance(bytesize, bool) or not isinstance(bytesize, int) or bytesize not in (7, 8):
+        raise DeltaValueError(f"invalid bytesize {bytesize!r}: expected 7 or 8")
+    else:
+        resolved_bytesize = bytesize
+    if parity is None:
+        resolved_parity = "E" if is_ascii else "N"
+    elif not isinstance(parity, str) or parity.strip().upper() not in ("N", "E", "O"):
+        raise DeltaValueError(f"invalid parity {parity!r}: expected 'N', 'E', or 'O'")
+    else:
+        resolved_parity = parity.strip().upper()
+    if isinstance(stopbits, bool) or not isinstance(stopbits, int) or stopbits not in (1, 2):
+        raise DeltaValueError(f"invalid stopbits {stopbits!r}: expected 1 or 2")
+    if not isinstance(handle_local_echo, bool):
+        raise DeltaValueError(
+            f"invalid handle_local_echo {handle_local_echo!r}: expected a boolean"
+        )
+    return baudrate, resolved_bytesize, resolved_parity, stopbits, handle_local_echo
 
 
 #: pymodbus method name per read function code.
@@ -222,9 +317,15 @@ class AsyncDeltaPLC:
 
     def __init__(
         self,
-        host: str,
+        host: str | None = None,
         *,
         port: int = 502,
+        serial_port: str | None = None,
+        baudrate: int = 9600,
+        bytesize: int | None = None,
+        parity: str | None = None,
+        stopbits: int = 1,
+        handle_local_echo: bool = False,
         unit: int = 1,
         timeout: float = 2.0,
         connect_timeout: float = 3.0,
@@ -237,11 +338,30 @@ class AsyncDeltaPLC:
         auto_connect: bool = False,
         series: str | SeriesProfile = "auto",
         strict_series: bool = False,
-        framer: str = "socket",
+        framer: str | None = None,
     ) -> None:
-        self.framer, framer_type = resolve_framer(framer)
-        self.host = host
+        self.transport, self.host, self.serial_port = resolve_transport(host, serial_port)
+        if framer is None:
+            framer = "socket" if self.transport == "tcp" else "ascii"
+        self.framer, framer_type = resolve_framer(framer, transport=self.transport)
+        (
+            self.baudrate,
+            self.bytesize,
+            self.parity,
+            self.stopbits,
+            self.handle_local_echo,
+        ) = validate_serial_settings(
+            self.framer,
+            baudrate=baudrate,
+            bytesize=bytesize,
+            parity=parity,
+            stopbits=stopbits,
+            handle_local_echo=handle_local_echo,
+        )
         self.port = port
+        self.endpoint = (
+            f"{self.host}:{self.port}" if self.transport == "tcp" else str(self.serial_port)
+        )
         self.unit = unit
         self.timeout = timeout
         self.connect_timeout = connect_timeout
@@ -264,9 +384,35 @@ class AsyncDeltaPLC:
         self._detected_d1001: int | None = None
         self._effective_profile: SeriesProfile = self._configured_profile or DEFAULT_PROFILE
         # The driver owns retry and reconnect policy, so pymodbus defaults are off.
-        self._client = AsyncModbusTcpClient(
-            host, port=port, framer=framer_type, timeout=timeout, retries=0, reconnect_delay=0
-        )
+        self._client: AsyncModbusTcpClient | AsyncModbusSerialClient
+        if self.transport == "tcp":
+            self._client = AsyncModbusTcpClient(
+                str(self.host),
+                port=port,
+                framer=framer_type,
+                timeout=timeout,
+                retries=0,
+                reconnect_delay=0,
+            )
+        else:
+            try:
+                self._client = AsyncModbusSerialClient(
+                    str(self.serial_port),
+                    framer=framer_type,
+                    baudrate=self.baudrate,
+                    bytesize=self.bytesize,
+                    parity=self.parity,
+                    stopbits=self.stopbits,
+                    handle_local_echo=self.handle_local_echo,
+                    timeout=timeout,
+                    retries=0,
+                    reconnect_delay=0,
+                )
+            except RuntimeError as exc:
+                raise DeltaConnectionError(
+                    "pyserial is required for serial/COM port support; "
+                    f"install it with 'pip install pyserial>=3.5' ({exc})"
+                ) from exc
         self._lock = asyncio.Lock()
 
     # -- lifecycle ---------------------------------------------------------
@@ -333,13 +479,11 @@ class AsyncDeltaPLC:
             except (asyncio.TimeoutError, OSError, ConnectionException, ModbusException) as exc:
                 if self._strict_series:
                     raise ModelDetectionError(f"failed to probe model ID: {exc}") from exc
-                raise DeltaConnectionError(
-                    f"could not connect to {self.host}:{self.port}: {exc}"
-                ) from exc
+                raise DeltaConnectionError(f"could not connect to {self.endpoint}: {exc}") from exc
             if not connected:
                 if self._strict_series:
-                    raise ModelDetectionError(f"failed to connect to {self.host}:{self.port}")
-                raise DeltaConnectionError(f"could not connect to {self.host}:{self.port}")
+                    raise ModelDetectionError(f"failed to connect to {self.endpoint}")
+                raise DeltaConnectionError(f"could not connect to {self.endpoint}")
 
             await self._detect_model_locked()
         except Exception:
@@ -469,9 +613,7 @@ class AsyncDeltaPLC:
         if self.is_connected:
             return
         if not self.auto_connect:
-            raise NotConnectedError(
-                f"{self.host}:{self.port} is not connected; call connect() first"
-            )
+            raise NotConnectedError(f"{self.endpoint} is not connected; call connect() first")
         await self._connect_locked()
 
     # -- public reads ------------------------------------------------------

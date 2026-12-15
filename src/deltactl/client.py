@@ -21,7 +21,13 @@ from typing import Any, TypeVar
 from .errors import DeltaTimeoutError
 from .planning import ReadGroup
 from .profiles import SeriesProfile
-from .transport import AsyncDeltaPLC, GroupResult, resolve_framer
+from .transport import (
+    AsyncDeltaPLC,
+    GroupResult,
+    resolve_framer,
+    resolve_transport,
+    validate_serial_settings,
+)
 
 __all__ = ["DeltaPLC"]
 
@@ -92,9 +98,15 @@ class DeltaPLC:
 
     def __init__(
         self,
-        host: str,
+        host: str | None = None,
         *,
         port: int = 502,
+        serial_port: str | None = None,
+        baudrate: int = 9600,
+        bytesize: int | None = None,
+        parity: str | None = None,
+        stopbits: int = 1,
+        handle_local_echo: bool = False,
         unit: int = 1,
         timeout: float = 2.0,
         connect_timeout: float = 3.0,
@@ -107,12 +119,31 @@ class DeltaPLC:
         auto_connect: bool = False,
         series: str | SeriesProfile = "auto",
         strict_series: bool = False,
-        framer: str = "socket",
+        framer: str | None = None,
         sync_call_timeout: float = 120.0,
     ) -> None:
-        normalized_framer, _framer_type = resolve_framer(framer)
+        # Pre-validate everything before the loop thread exists so invalid
+        # arguments fail fast with DeltaValueError and spawn zero threads.
+        transport, host_clean, serial_clean = resolve_transport(host, serial_port)
+        if framer is None:
+            framer = "socket" if transport == "tcp" else "ascii"
+        normalized_framer, _framer_type = resolve_framer(framer, transport=transport)
+        baudrate_v, bytesize_v, parity_v, stopbits_v, local_echo_v = validate_serial_settings(
+            normalized_framer,
+            baudrate=baudrate,
+            bytesize=bytesize,
+            parity=parity,
+            stopbits=stopbits,
+            handle_local_echo=handle_local_echo,
+        )
         options: dict[str, Any] = {
             "port": port,
+            "serial_port": serial_clean,
+            "baudrate": baudrate_v,
+            "bytesize": bytesize_v,
+            "parity": parity_v,
+            "stopbits": stopbits_v,
+            "handle_local_echo": local_echo_v,
             "unit": unit,
             "timeout": timeout,
             "connect_timeout": connect_timeout,
@@ -133,7 +164,7 @@ class DeltaPLC:
         self._closed = False
         # pymodbus captures the running loop in its constructor, so the async
         # client must be built on the loop thread, not on the caller's thread.
-        self._client = self._submit_raw(lambda: AsyncDeltaPLC(host, **options)).result(
+        self._client = self._submit_raw(lambda: AsyncDeltaPLC(host_clean, **options)).result(
             sync_call_timeout
         )
         atexit.register(self.close)
@@ -142,8 +173,58 @@ class DeltaPLC:
 
     @property
     def framer(self) -> str:
-        """Normalized Modbus framer name ('socket' or 'ascii')."""
+        """Normalized Modbus framer name ('socket', 'ascii', or 'rtu')."""
         return self._client.framer
+
+    @property
+    def transport(self) -> str:
+        """Underlying transport: 'tcp' or 'serial'."""
+        return self._client.transport
+
+    @property
+    def host(self) -> str | None:
+        """TCP host, or None for serial transport."""
+        return self._client.host
+
+    @property
+    def port(self) -> int:
+        """TCP Modbus port (default 502; unused for serial transport)."""
+        return self._client.port
+
+    @property
+    def serial_port(self) -> str | None:
+        """Serial COM port name, or None for TCP transport."""
+        return self._client.serial_port
+
+    @property
+    def baudrate(self) -> int:
+        """Serial baud rate."""
+        return self._client.baudrate
+
+    @property
+    def bytesize(self) -> int:
+        """Serial data bits (7 or 8)."""
+        return self._client.bytesize
+
+    @property
+    def parity(self) -> str:
+        """Serial parity ('N', 'E', or 'O')."""
+        return self._client.parity
+
+    @property
+    def stopbits(self) -> int:
+        """Serial stop bits (1 or 2)."""
+        return self._client.stopbits
+
+    @property
+    def handle_local_echo(self) -> bool:
+        """Whether serial local echo from the dongle is discarded."""
+        return self._client.handle_local_echo
+
+    @property
+    def endpoint(self) -> str:
+        """Human-readable endpoint ('host:port' for TCP, COM port for serial)."""
+        return self._client.endpoint
 
     @property
     def series(self) -> str | SeriesProfile:

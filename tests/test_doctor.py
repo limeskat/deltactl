@@ -123,7 +123,7 @@ async def test_scan_opt_in(monkeypatch):
 async def test_doctor_passive_check_set():
     report = await run_doctor()
     names = {c.name for c in report.checks}
-    assert names == {"interface", "address", "arp"}
+    assert names == {"interface", "address", "arp", "serial_ports"}
 
 
 def test_route_lookup_parameter_binding(monkeypatch):

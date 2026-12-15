@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from deltactl.errors import UnknownModelCodeError
+from deltactl.errors import DeltaValueError, UnknownModelCodeError
 from deltactl.net_inventory import (
     AdapterInfo,
     NetworkSnapshot,
@@ -24,7 +24,7 @@ from deltactl.net_inventory import (
     select_candidate_adapter,
 )
 from deltactl.profiles import decode_d1001, get_profile
-from deltactl.transport import AsyncDeltaPLC
+from deltactl.transport import AsyncDeltaPLC, resolve_framer, validate_serial_settings
 
 
 @dataclass
@@ -599,13 +599,84 @@ async def _check_tcp502(host: str, port: int, timeout: float) -> CheckResult:
         )
 
 
+def _list_serial_ports() -> list[str]:
+    """Enumerate available COM/serial ports via pyserial (empty if unavailable)."""
+    try:
+        from serial.tools.list_ports import comports  # type: ignore[import-untyped]
+
+        return [str(port.device) for port in comports()]
+    except Exception:  # noqa: BLE001 - pyserial missing or enumeration failed
+        return []
+
+
+def _is_serial_url(serial_port: str) -> bool:
+    """True for loopback/virtual serial URLs that skip the OS port registry."""
+    lowered = serial_port.strip().lower()
+    return "://" in lowered or "nullmodem" in lowered or lowered.startswith("__pymodbus")
+
+
+def _check_serial_port_sync(serial_port: str) -> CheckResult:
+    """Verify a serial/COM port exists in the OS registry (URLs skipped)."""
+    if _is_serial_url(serial_port):
+        return CheckResult(
+            "serial_port",
+            "PASS",
+            f"Serial endpoint {serial_port} is a loopback/virtual URL; registry check skipped",
+        )
+    try:
+        from serial.tools.list_ports import comports  # type: ignore[import-untyped]
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            "serial_port",
+            "FAIL",
+            f"pyserial is required for serial/COM port support; install pyserial>=3.5 ({exc})",
+        )
+    try:
+        devices = [str(port.device) for port in comports()]
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult("serial_port", "WARN", f"could not enumerate serial ports: {exc}")
+    wanted = serial_port.strip().lower()
+    if any(device.lower() == wanted for device in devices):
+        return CheckResult("serial_port", "PASS", f"Serial port {serial_port} found")
+    available = ", ".join(devices) if devices else "none found"
+    return CheckResult(
+        "serial_port",
+        "FAIL",
+        f"Serial port {serial_port} not found (available: {available})",
+    )
+
+
+_SERIAL_HINTS = [
+    (
+        "Serial check failed: make sure the COM port is free (close WPLSoft/ISPSoft "
+        "and other serial monitors that may hold the port)."
+    ),
+    (
+        "Verify the serial settings match the PLC COM port: Delta DVP factory default "
+        "is Modbus ASCII 9600 baud, 7 data bits, even parity, 1 stop bit (7E1); "
+        "RTU setups commonly use 9600 8N1."
+    ),
+    (
+        "Check RS-232/RS-485 wiring (TX/RX crossed, shield/common grounded) and "
+        "RS-485 termination/biasing, and confirm the PLC station/unit ID."
+    ),
+]
+
+
 async def _check_modbus_and_plc(
-    host: str,
+    host: str | None,
     port: int,
     unit: int,
     timeout: float,
     series: str = "auto",
-    framer: str = "socket",
+    framer: str | None = None,
+    *,
+    serial_port: str | None = None,
+    baudrate: int = 9600,
+    bytesize: int | None = None,
+    parity: str | None = None,
+    stopbits: int = 1,
+    handle_local_echo: bool = False,
 ) -> tuple[CheckResult, CheckResult, CheckResult, dict[str, Any] | None]:
     """Perform Modbus diagnostic reads and interpret PLC state."""
     start = time.perf_counter()
@@ -623,7 +694,17 @@ async def _check_modbus_and_plc(
     ]
     try:
         async with AsyncDeltaPLC(
-            host, port=port, unit=unit, timeout=timeout, framer=framer
+            host,
+            port=port,
+            serial_port=serial_port,
+            baudrate=baudrate,
+            bytesize=bytesize,
+            parity=parity,
+            stopbits=stopbits,
+            handle_local_echo=handle_local_echo,
+            unit=unit,
+            timeout=timeout,
+            framer=framer,
         ) as plc_client:
             data = await plc_client.read_many(tags)
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -761,25 +842,123 @@ async def run_doctor(
     host: str | None = None,
     *,
     port: int = 502,
+    serial_port: str | None = None,
+    baudrate: int = 9600,
+    bytesize: int | None = None,
+    parity: str | None = None,
+    stopbits: int = 1,
+    handle_local_echo: bool = False,
     unit: int = 1,
     scan: str | None = None,
     strict: bool = False,
     timeout: float = 2.0,
     series: str = "auto",
-    framer: str = "socket",
+    framer: str | None = None,
 ) -> DoctorReport:
     """Run system network and PLC diagnostics.
 
     One adapter inventory snapshot is collected per run.  Route lookup is used
     only for reporting; the physical candidate comes from link/media inventory.
+    With ``serial_port`` the Ethernet-only checks are skipped and serial/COM
+    checks run instead; with neither host nor serial port the run is passive
+    (informational Ethernet checks plus a ``serial_ports`` enumeration).
     """
+    host_clean = host.strip() if isinstance(host, str) and host.strip() else None
+    if host is not None and host_clean is None and not isinstance(host, str):
+        raise DeltaValueError(f"invalid host {host!r}: expected a non-empty string")
+    serial_clean = (
+        serial_port.strip() if isinstance(serial_port, str) and serial_port.strip() else None
+    )
+    if serial_port is not None and serial_clean is None and not isinstance(serial_port, str):
+        raise DeltaValueError(f"invalid serial_port {serial_port!r}: expected a non-empty string")
+    if host_clean is not None and serial_clean is not None:
+        raise DeltaValueError(
+            "host and serial_port are mutually exclusive: specify either host "
+            "(Modbus TCP) or serial_port (serial COM), not both"
+        )
+    if serial_clean is not None and scan is not None:
+        raise DeltaValueError("--scan cannot be used with serial_port (serial COM transport)")
+    transport = "serial" if serial_clean is not None else "tcp"
+    resolved_framer_raw = (
+        framer if framer is not None else ("ascii" if transport == "serial" else "socket")
+    )
+    resolved_framer, _ = resolve_framer(resolved_framer_raw, transport=transport)
+    baudrate_v, bytesize_v, parity_v, stopbits_v, local_echo_v = validate_serial_settings(
+        resolved_framer,
+        baudrate=baudrate,
+        bytesize=bytesize,
+        parity=parity,
+        stopbits=stopbits,
+        handle_local_echo=handle_local_echo,
+    )
     ts = datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
     checks: list[CheckResult] = []
     hints: list[str] = []
     plc_dict: dict[str, Any] | None = None
-    snapshot = await asyncio.to_thread(safe_collect_network_snapshot)
+    # Serial mode skips Ethernet-only checks, so no network snapshot is needed.
+    snapshot = (
+        await asyncio.to_thread(safe_collect_network_snapshot) if serial_clean is None else None
+    )
 
-    if host is None:
+    if serial_clean is not None:
+        target_serial: dict[str, Any] = {
+            "transport": "serial",
+            "serial_port": serial_clean,
+            "baudrate": baudrate_v,
+            "bytesize": bytesize_v,
+            "parity": parity_v,
+            "stopbits": stopbits_v,
+            "handle_local_echo": local_echo_v,
+            "framer": resolved_framer,
+            "unit": unit,
+        }
+        serial_res = await asyncio.to_thread(_check_serial_port_sync, serial_clean)
+        checks.append(serial_res)
+        if serial_res.status == "PASS":
+            modbus_res, plc_res, model_res, plc_dict = await _check_modbus_and_plc(
+                None,
+                port,
+                unit,
+                timeout,
+                series=series,
+                framer=resolved_framer,
+                serial_port=serial_clean,
+                baudrate=baudrate_v,
+                bytesize=bytesize_v,
+                parity=parity_v,
+                stopbits=stopbits_v,
+                handle_local_echo=local_echo_v,
+            )
+            checks.append(modbus_res)
+            checks.append(plc_res)
+            checks.append(model_res)
+            if modbus_res.status == "FAIL":
+                hints.extend(_SERIAL_HINTS)
+        else:
+            checks.append(
+                CheckResult(
+                    "modbus", "SKIP", "Modbus check skipped because serial port check failed"
+                )
+            )
+            checks.append(
+                CheckResult("plc", "SKIP", "PLC check skipped because serial port check failed")
+            )
+            checks.append(
+                CheckResult("model", "SKIP", "Model check skipped because serial port check failed")
+            )
+            hints.extend(_SERIAL_HINTS)
+        return DoctorReport(
+            ts=ts,
+            target=target_serial,
+            verdict=verdict(checks, strict=strict),
+            checks=checks,
+            plc=plc_dict,
+            hints=hints,
+            network=None,
+        )
+
+    assert snapshot is not None  # collected above for every non-serial mode
+    if host_clean is None:
         # Passive mode: informational checks only
         iface_res, _ = await asyncio.to_thread(_check_interface_sync, None, snapshot)
         checks.append(iface_res)
@@ -789,6 +968,22 @@ async def run_doctor(
 
         arp_res = await asyncio.to_thread(_check_arp_sync)
         checks.append(arp_res)
+
+        ports_found = await asyncio.to_thread(_list_serial_ports)
+        if ports_found:
+            checks.append(
+                CheckResult(
+                    "serial_ports", "PASS", f"Available serial/COM ports: {', '.join(ports_found)}"
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    "serial_ports",
+                    "PASS",
+                    "No serial/COM ports found (pyserial enumeration returned none)",
+                )
+            )
 
         if scan is not None:
             found = await scan_subnet(scan, port=port, timeout=0.2, concurrency=64)
@@ -800,6 +995,7 @@ async def run_doctor(
             checks.append(CheckResult("scan", "PASS", detail))
 
         hints.append("Supply --host <ip> for Modbus/L7 checks.")
+        hints.append("Supply --serial-port <COM> for serial Modbus checks.")
         return DoctorReport(
             ts=ts,
             target=None,
@@ -811,6 +1007,8 @@ async def run_doctor(
         )
 
     # Host mode
+    host = host_clean
+    assert host is not None
     target = {"host": host, "port": port, "unit": unit}
 
     iface_res, dev = await asyncio.to_thread(_check_interface_sync, host, snapshot)
@@ -832,7 +1030,7 @@ async def run_doctor(
 
     if tcp_res.status == "PASS":
         modbus_res, plc_res, model_res, plc_dict = await _check_modbus_and_plc(
-            host, port, unit, timeout, series=series, framer=framer
+            host, port, unit, timeout, series=series, framer=resolved_framer
         )
         checks.append(modbus_res)
         checks.append(plc_res)
