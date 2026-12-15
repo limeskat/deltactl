@@ -3,6 +3,38 @@
 All notable changes to `deltactl` are documented here. The project is pre-1.0;
 minor releases may contain breaking API changes, which are called out explicitly.
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- Serial COM port (RS-232/RS-485) transport via `pyserial>=3.5`. `AsyncDeltaPLC` and
+  `DeltaPLC` accept `serial_port` instead of `host` (mutually exclusive), plus `baudrate`
+  (default 9600), `bytesize`, `parity`, `stopbits`, and `handle_local_echo`. Serial defaults
+  match the Delta DVP factory COM protocol: Modbus ASCII at 9600 7E1; `framer="rtu"`
+  defaults to 8N1.
+- Serial CLI flags (`--serial-port`, `--baudrate`, `--bytesize`, `--parity`, `--stopbits`,
+  `--local-echo`) and environment variables (`DELTA_PLC_SERIAL_PORT`, `DELTA_PLC_BAUDRATE`,
+  `DELTA_PLC_BYTESIZE`, `DELTA_PLC_PARITY`, `DELTA_PLC_STOPBITS`, `DELTA_PLC_LOCAL_ECHO`)
+  wired through `read`, `write`, `watch`, `doctor`, and `series-detect`. `--port` /
+  `DELTA_PLC_PORT` remains the TCP port. Serial JSON output reports `"transport": "serial"`
+  and `"serial_port"` instead of `host`/`port`. `doctor --scan` and `net-setup` remain
+  Ethernet-only and reject `--serial-port`.
+- `doctor --serial-port`: skips Ethernet checks, verifies the COM port (URLs such as
+  `socket://` skip the registry check), probes the PLC with the serial settings, and emits
+  serial troubleshooting hints (port busy/WPLSoft open, baudrate, 7E1 vs 8N1, RS-485
+  wiring, unit ID) on failure. Passive `doctor` adds a `serial_ports` enumeration check.
+- Modbus ASCII-over-TCP framer (`framer="ascii"` / `--framer ascii`) for the WPLSoft
+  `DVPSimulator` over TCP, including `deltactl mock --framer ascii`.
+
+### Changed
+
+- `resolve_framer(framer, *, transport="tcp")` validates framers per transport:
+  `socket`/`ascii` for TCP and `ascii`/`rtu` for serial; mismatches raise
+  `DeltaValueError` (exit code 2 in the CLI). Connection and not-connected errors now
+  report the endpoint (`COM3` or `host:port`) rather than `None:502` for serial clients.
+- Missing `pyserial` at runtime is mapped to `DeltaConnectionError` with an actionable
+  install message.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

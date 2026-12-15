@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deltactl"
-version = "0.4.0"
+version = "0.5.0"
 description = "Delta DVP PLC driver and CLI over Modbus TCP"
 readme = "README.md"
 requires-python = ">=3.10"
